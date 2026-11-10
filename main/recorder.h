@@ -1,0 +1,60 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "esp_err.h"
+
+/*
+ * Recording core. Owns the camera frames:
+ *   1280x960 YUV420 -> PPA bilinear 2x downscale -> 640x480 -> HW H.264 (GOP 10, QP 25-28)
+ *   -> 10 s MP4 segments cut on IDR frames -> segq (RAM queue, SD spillover).
+ * Snapshots are served from the same frames so they never steal frames from recording.
+ */
+
+#define REC_OUT_WIDTH   640
+#define REC_OUT_HEIGHT  480
+#define REC_SEGMENT_US  10000000
+#define REC_GOP         10
+#define REC_QP_MIN      25      /* Pi recorder: h264_minimum_qp_value=25 */
+#define REC_QP_MAX      28      /* Pi recorder: h264_maximum_qp_value=28 */
+
+typedef struct {
+    bool enabled;
+    uint64_t frames;            /* frames received from the camera */
+    uint64_t encoded;           /* frames encoded while recording */
+    uint32_t frame_gaps;        /* intervals longer than 1.5 frame periods */
+    uint32_t max_interval_ms;
+    uint32_t camera_timeouts;
+    float fps;                  /* over the last ~10 s */
+    uint32_t segments;
+    uint32_t segment_errors;
+    uint32_t last_segment_bytes;
+    uint32_t last_segment_frames;
+    uint32_t last_segment_ms;
+    uint64_t encoded_bytes;
+    int64_t last_frame_mono_us;
+    uint32_t last_frame_age_ms;     /* UINT32_MAX if none yet */
+    uint32_t last_segment_age_ms;   /* since the last finished segment or recording start */
+    uint32_t partial_dropped;       /* partial segments discarded at stop */
+    uint32_t fault_reboots;         /* consecutive recovery reboots (resets after a good segment) */
+    bool camera_failed;             /* not recording and no longer rebooting to recover */
+    bool locked;                    /* frame-rate lock: frames within 5 ms of the 100 ms grid */
+    int32_t lock_phase_us;          /* averaged frame phase against the grid (x.x50 s) */
+    int32_t lock_lines_x100;        /* learnt frame-length trim, 1/100 lines (sensor vs dome clock) */
+    uint32_t lock_vts;              /* frame length in use */
+    uint32_t lock_vts_errors;       /* failed frame-length writes (sensor bus) */
+} recorder_stats_t;
+
+typedef esp_err_t (*recorder_jpeg_cb_t)(const uint8_t *jpg, size_t len, void *ctx);
+
+esp_err_t recorder_start(void);
+/* The camera or recorder did not start at boot: recording has stopped, so reboot to retry, counted
+ * with the recorder's other fault reboots (after 3 in a row the dome stays up, camera_failed). */
+void recorder_start_failed(const char *why);
+bool recorder_started(void);
+void recorder_set_enabled(bool on);
+void recorder_get_stats(recorder_stats_t *out);
+
+/* JPEG of the next frame: full = 1280x960 sensor frame, otherwise the 640x480 recorded frame. */
+esp_err_t recorder_snapshot(bool full, int quality, recorder_jpeg_cb_t cb, void *ctx);

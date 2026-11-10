@@ -1,0 +1,6 @@
+dependencies:
+  idf: ">=5.5"
+  espressif/esp_video: ">=2.2,<3.0"
+  # Used directly by recorder.c; esp_video only pulls it in conditionally.
+  espressif/esp_h264: "1.4.*"
+  espressif/mdns: "^1.4.0"

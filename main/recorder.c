@@ -1,0 +1,691 @@
+#include "recorder.h"
+
+#include <inttypes.h>
+#include <math.h>
+#include <string.h>
+#include "camera.h"
+#include "driver/jpeg_encode.h"
+#include "driver/ppa.h"
+#include "esp_attr.h"
+#include "esp_check.h"
+#include "esp_h264_alloc.h"
+#include "esp_h264_enc_single_hw.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_system.h"
+#include "esp_task_wdt.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "mp4_mux.h"
+#include "ov5647_mode.h"
+#include "segq.h"
+#include "timekeep.h"
+
+#define REC_FPS             10
+#define REC_BITRATE         4000000     /* high enough that the QP bounds, not the bitrate, decide quality */
+/* segq's MIN_FREE_PSRAM_BLOCK is sized for two of these. Above about 2.4 Mbps a segment closes early
+ * (bench maximum so far 2.15 MB per segment). */
+#define SEG_DATA_CAP        (3 * 1024 * 1024)
+#define SEG_MAX_SAMPLES     200         /* 10 s at 10 fps with margin for a late IDR */
+#define H264_OUT_CAP        (512 * 1024)
+#define CACHE_ALIGN         128
+#define STALL_REBOOT_US     (30 * 1000000LL)   /* no frames for 30 s: reboot (Pi: systemd watchdog) */
+#define NO_SEGMENT_REBOOT_US (60 * 1000000LL)  /* recording but no segment for 60 s (Pi: same rule) */
+#define MAX_FAULT_REBOOTS   3       /* then stop rebooting (a wedged sensor would loop forever) */
+#define MIN_KEEP_SEGMENT_MS 9500    /* partial segments at stop/reboot are dropped, like the Pi */
+#define FAULT_MAGIC         0x5d0e0001u
+#define QUEUE_STUCK_US      (5 * 60 * 1000000LL)   /* every segment dropped at the hand-off this long */
+/* Frame-rate lock: the sensor's crystal is not the server's clock, so a fixed frame length
+ * drifts by tens of ppm (files per day not exactly 8640, names stepping 9 or 11 s now and then).
+ * A slow phase-locked loop keeps every frame on a 100 ms grid of the (server-synced) dome clock
+ * by trimming the frame length a line at a time (20.3 us, 203 ppm) and dithering between
+ * neighbouring lengths. Frames sit at x.x50 s, 50 ms from any second boundary, so 100-frame
+ * files are exactly 10.000 s and their names exactly 10 s apart. Simulated against +-300 ppm
+ * sensor error, 3 ms arrival jitter, late dequeues and clock slews: phase within 2 ms. */
+#define LOCK_PHASE_US       50000
+#define LOCK_LINE_US        (OV5647_MODE_LINE_NS / 1000.0f)
+#define LOCK_KP             (1.0f / (200.0f * LOCK_LINE_US))   /* phase error removed over ~200 frames */
+#define LOCK_KI             (LOCK_KP / 400.0f)                 /* frequency learnt over ~400 frames */
+#define LOCK_OUTLIER_US     8000        /* late dequeue (busy recorder): ignore the sample */
+#define LOCK_REACQUIRE      50          /* that many outliers in a row = the clock moved: follow it */
+#define LOCK_LOCKED_US      5000
+#define LOCK_LATE_RUN       3           /* outliers in a row that can be late dequeues (camera buffers);
+                                           a longer run is the clock moving */
+#define VTS_BACKOFF_FRAMES  50          /* after a failed frame-length write (sensor bus trouble) */
+#define TASK_STACK          8192
+#define TASK_PRIO           10
+
+static const char *TAG = "recorder";
+
+/* Survive software resets: consecutive fault reboots without a good segment in between. */
+static RTC_NOINIT_ATTR uint32_t s_fault_magic;
+static RTC_NOINIT_ATTR uint32_t s_fault_reboots;
+
+static esp_h264_enc_handle_t s_enc;
+static esp_h264_enc_param_handle_t s_enc_param;
+static ppa_client_handle_t s_ppa;
+static uint8_t *s_scaled;
+static uint32_t s_scaled_size;
+static uint8_t *s_h264_out;
+static uint32_t s_h264_out_size;
+
+static mp4_seg_t s_seg;
+static bool s_seg_open;
+static bool s_cut_pending;
+static int64_t s_seg_start_us;
+
+static volatile bool s_enabled = true;
+static bool s_was_enabled;
+static bool s_armed;                   /* recording-enabled edge seen by the task loop */
+static int64_t s_last_segment_us;      /* last successful segment, or when recording (re)started */
+static recorder_stats_t s_stats;
+static SemaphoreHandle_t s_stats_lock;
+static bool s_started;
+
+/* Snapshot hand-off between the HTTP task and the recorder task. */
+static jpeg_encoder_handle_t s_jpeg;
+static uint8_t *s_jpeg_out;
+static size_t s_jpeg_out_size;
+static uint8_t *s_snap_rgb;
+static size_t s_snap_rgb_size;
+static SemaphoreHandle_t s_snap_lock;     /* one snapshot at a time */
+static SemaphoreHandle_t s_snap_done;
+static volatile bool s_snap_full;
+static volatile int s_snap_quality;
+static esp_err_t s_snap_result;
+static uint32_t s_snap_len;
+/* A request is pending while req != done. The recorder latches the request number before it
+ * starts, so a late answer to a timed-out request is never handed to a newer one. */
+static uint32_t s_snap_req_seq;
+static uint32_t s_snap_done_seq;
+static bool s_wdt_on;
+static int64_t s_handoff_stuck_since;   /* first of an unbroken run of hand-off drops, 0 = none */
+static bool s_queue_stuck;
+
+static float s_lock_f, s_lock_resid, s_lock_avg;
+static bool s_lock_have_avg;
+static int s_lock_skips;
+static int s_lock_vts = OV5647_MODE_VTS;
+static int s_vts_backoff;
+
+/* fps over a sliding window */
+static int64_t s_win_start_us;
+static uint32_t s_win_frames;
+
+static esp_err_t init_encoder(void)
+{
+    esp_h264_enc_cfg_hw_t cfg = {
+        .pic_type = ESP_H264_RAW_FMT_O_UYY_E_VYY,
+        .gop = REC_GOP,
+        .fps = REC_FPS,
+        .res = {.width = REC_OUT_WIDTH, .height = REC_OUT_HEIGHT},
+        .rc = {.bitrate = REC_BITRATE, .qp_min = REC_QP_MIN, .qp_max = REC_QP_MAX},
+    };
+    ESP_RETURN_ON_FALSE(esp_h264_enc_hw_new(&cfg, &s_enc) == ESP_H264_ERR_OK, ESP_FAIL, TAG, "h264 new");
+    ESP_RETURN_ON_FALSE(esp_h264_enc_open(s_enc) == ESP_H264_ERR_OK, ESP_FAIL, TAG, "h264 open");
+    esp_h264_enc_param_hw_handle_t hw_param;
+    ESP_RETURN_ON_FALSE(esp_h264_enc_hw_get_param_hd(s_enc, &hw_param) == ESP_H264_ERR_OK, ESP_FAIL, TAG, "h264 param");
+    s_enc_param = &hw_param->base;
+
+    s_scaled = esp_h264_aligned_calloc(CACHE_ALIGN, 1, REC_OUT_WIDTH * REC_OUT_HEIGHT * 3 / 2,
+                                       &s_scaled_size, MALLOC_CAP_SPIRAM);
+    s_h264_out = esp_h264_aligned_calloc(CACHE_ALIGN, 1, H264_OUT_CAP, &s_h264_out_size, MALLOC_CAP_SPIRAM);
+    ESP_RETURN_ON_FALSE(s_scaled && s_h264_out, ESP_ERR_NO_MEM, TAG, "encoder buffers");
+
+    ppa_client_config_t ppa_cfg = {.oper_type = PPA_OPERATION_SRM, .max_pending_trans_num = 1};
+    ESP_RETURN_ON_ERROR(ppa_register_client(&ppa_cfg, &s_ppa), TAG, "ppa client");
+
+    camera_info_t cam;
+    camera_get_info(&cam);
+    jpeg_encode_engine_cfg_t eng_cfg = {.timeout_ms = 500};
+    ESP_RETURN_ON_ERROR(jpeg_new_encoder_engine(&eng_cfg, &s_jpeg), TAG, "jpeg engine");
+    jpeg_encode_memory_alloc_cfg_t mem_cfg = {.buffer_direction = JPEG_ENC_ALLOC_OUTPUT_BUFFER};
+    s_jpeg_out = jpeg_alloc_encoder_mem(cam.width * cam.height, &mem_cfg, &s_jpeg_out_size);
+    ESP_RETURN_ON_FALSE(s_jpeg_out, ESP_ERR_NO_MEM, TAG, "jpeg out buffer");
+    s_snap_rgb_size = cam.width * cam.height * 2;
+    s_snap_rgb = heap_caps_aligned_calloc(CACHE_ALIGN, 1, s_snap_rgb_size, MALLOC_CAP_SPIRAM);
+    ESP_RETURN_ON_FALSE(s_snap_rgb, ESP_ERR_NO_MEM, TAG, "snapshot buffer");
+
+    return mp4_seg_init(&s_seg, SEG_DATA_CAP, SEG_MAX_SAMPLES, REC_OUT_WIDTH, REC_OUT_HEIGHT, REC_FPS);
+}
+
+static esp_err_t scale_frame(const camera_frame_t *f, const camera_info_t *cam)
+{
+    ppa_srm_oper_config_t op = {
+        .in = {
+            .buffer = f->data,
+            .pic_w = cam->width,
+            .pic_h = cam->height,
+            .block_w = cam->width,
+            .block_h = cam->height,
+            .srm_cm = PPA_SRM_COLOR_MODE_YUV420,
+            .yuv_range = PPA_COLOR_RANGE_LIMIT,     /* YUV->YUV: scaled only, no range change */
+            .yuv_std = PPA_COLOR_CONV_STD_RGB_YUV_BT601,
+        },
+        .out = {
+            .buffer = s_scaled,
+            .buffer_size = s_scaled_size,
+            .pic_w = REC_OUT_WIDTH,
+            .pic_h = REC_OUT_HEIGHT,
+            .srm_cm = PPA_SRM_COLOR_MODE_YUV420,
+            .yuv_range = PPA_COLOR_RANGE_LIMIT,
+            .yuv_std = PPA_COLOR_CONV_STD_RGB_YUV_BT601,
+        },
+        .rotation_angle = PPA_SRM_ROTATION_ANGLE_0,
+        .scale_x = (float)REC_OUT_WIDTH / cam->width,
+        .scale_y = (float)REC_OUT_HEIGHT / cam->height,
+        .mode = PPA_TRANS_MODE_BLOCKING,
+    };
+    return ppa_do_scale_rotate_mirror(s_ppa, &op);
+}
+
+/* YUV420 -> RGB565 on the PPA, then hardware JPEG (IDF 5.5.5's JPEG encoder has no YUV420 input). */
+static void serve_snapshot(const uint8_t *yuv, uint32_t w, uint32_t h, ppa_color_range_t range,
+                           uint32_t seq, int quality)
+{
+    ppa_srm_oper_config_t op = {
+        .in = {
+            .buffer = yuv,
+            .pic_w = w,
+            .pic_h = h,
+            .block_w = w,
+            .block_h = h,
+            .srm_cm = PPA_SRM_COLOR_MODE_YUV420,
+            .yuv_range = range,
+            .yuv_std = PPA_COLOR_CONV_STD_RGB_YUV_BT601,
+        },
+        .out = {
+            .buffer = s_snap_rgb,
+            .buffer_size = s_snap_rgb_size,
+            .pic_w = w,
+            .pic_h = h,
+            .srm_cm = PPA_SRM_COLOR_MODE_RGB565,
+        },
+        .rotation_angle = PPA_SRM_ROTATION_ANGLE_0,
+        .scale_x = 1.0f,
+        .scale_y = 1.0f,
+        .mode = PPA_TRANS_MODE_BLOCKING,
+    };
+    s_snap_result = ppa_do_scale_rotate_mirror(s_ppa, &op);
+    if (s_snap_result == ESP_OK) {
+        jpeg_encode_cfg_t enc = {
+            .width = w,
+            .height = h,
+            .src_type = JPEG_ENCODE_IN_FORMAT_RGB565,
+            .sub_sample = JPEG_DOWN_SAMPLING_YUV422,
+            .image_quality = quality,
+        };
+        s_snap_result = jpeg_encoder_process(s_jpeg, &enc, s_snap_rgb, w * h * 2,
+                                             s_jpeg_out, s_jpeg_out_size, &s_snap_len);
+    }
+    __atomic_store_n(&s_snap_done_seq, seq, __ATOMIC_RELEASE);
+    xSemaphoreGive(s_snap_done);
+}
+
+/* keep_short: false when closing because recording stops; partial segments are then dropped
+ * like the Pi's record.sh did (the server's concat service rejects files under 9.5 s anyway). */
+static void close_segment(bool keep_short)
+{
+    if (!s_seg_open || s_seg.count == 0) {
+        s_seg_open = false;
+        return;
+    }
+    s_seg_open = false;
+    uint32_t frames = s_seg.count;
+    uint32_t dur_ms = (uint32_t)(mp4_seg_duration_us(&s_seg) / 1000);
+    if (!keep_short && dur_ms < MIN_KEEP_SEGMENT_MS) {
+        ESP_LOGI(TAG, "dropping partial segment (%" PRIu32 " ms) at stop", dur_ms);
+        xSemaphoreTake(s_stats_lock, portMAX_DELAY);
+        s_stats.partial_dropped++;
+        xSemaphoreGive(s_stats_lock);
+        return;
+    }
+    uint8_t *file = NULL;
+    size_t len = 0;
+    esp_err_t err = mp4_seg_finalize(&s_seg, 0, &file, &len);
+    if (err == ESP_OK) {
+        err = segq_push(file, len, s_seg_start_us, frames, dur_ms);   /* takes ownership */
+    }
+    segq_stats_t qs;
+    segq_get_stats(&qs);        /* before s_stats_lock: never nest the two */
+    uint32_t queue_pushed = qs.pushed;
+
+    xSemaphoreTake(s_stats_lock, portMAX_DELAY);
+    if (err == ESP_ERR_TIMEOUT) {
+        /* Dropped at the queue hand-off (queue worker stuck on the SD card, counted there as
+         * dropped_handoff). The camera works, so this alone is no reason for a fault reboot,
+         * unless the queue stays stuck: a hung SD call would otherwise lose everything for good. */
+        int64_t now = esp_timer_get_time();
+        s_last_segment_us = now;
+        s_stats.segment_errors++;
+        if (!s_handoff_stuck_since) {
+            s_handoff_stuck_since = now;
+        } else if (now - s_handoff_stuck_since > QUEUE_STUCK_US) {
+            s_queue_stuck = true;
+        }
+    } else if (err == ESP_OK) {
+        s_handoff_stuck_since = 0;
+        s_last_segment_us = esp_timer_get_time();
+        s_stats.segments++;
+        s_stats.last_segment_bytes = len;
+        s_stats.last_segment_frames = frames;
+        s_stats.last_segment_ms = dur_ms;
+        s_stats.camera_failed = false;
+        /* Healthy again only once the queue worker takes segments in, not just because one fit in
+         * the hand-off queue: a worker hung on the card at every boot would otherwise reset the
+         * count each time and reboot forever. */
+        if (s_stats.segments - queue_pushed <= 1) {
+            s_fault_reboots = 0;
+        }
+    } else {
+        s_stats.segment_errors++;
+    }
+    xSemaphoreGive(s_stats_lock);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "segment dropped: %s", esp_err_to_name(err));
+    }
+}
+
+/* Reboot to recover, but at most MAX_FAULT_REBOOTS times in a row: after that keep the
+ * network, SD backlog and API alive and report camera_failed instead of looping. */
+static void fault_reboot(const char *why)
+{
+    if (s_fault_reboots >= MAX_FAULT_REBOOTS) {
+        if (!s_stats.camera_failed) {
+            ESP_LOGE(TAG, "%s; %d fault reboots in a row, not rebooting again", why, MAX_FAULT_REBOOTS);
+            xSemaphoreTake(s_stats_lock, portMAX_DELAY);
+            s_stats.camera_failed = true;
+            xSemaphoreGive(s_stats_lock);
+        }
+        return;
+    }
+    s_fault_reboots++;
+    ESP_LOGE(TAG, "%s, rebooting (%" PRIu32 "/%d)", why, s_fault_reboots, MAX_FAULT_REBOOTS);
+    camera_write_reg(0x0103, 0x01);     /* sensor software reset: the module has no reset line */
+    segq_prepare_restart(5000);         /* RAM queue to SD; the SD stays locked until the reset */
+    esp_restart();
+}
+
+/* t_frame: capture time as far as the frame-rate lock can tell (t_us minus a late dequeue). */
+static void encode_frame(int64_t t_us, int64_t t_frame)
+{
+    bool recording = s_enabled;
+    if (recording && !s_was_enabled) {
+        esp_h264_enc_force_idr(s_enc_param);    /* start the first segment on an IDR */
+    }
+    if (!recording && s_was_enabled) {
+        close_segment(false);
+    }
+    s_was_enabled = recording;
+    if (!recording) {
+        return;
+    }
+
+    /* Cut at 10 s: request an IDR for this frame and start the new segment with it. */
+    /* Cut at 100 frame periods by the same rounding the sample durations use (a dropped frame
+     * counts as the period it left out; a burst of queued frames at start-up does not add one). */
+    /* A late dequeue looks like a frame after a dropped one (two periods since the last), which
+     * would end a file at 99 frames and shift every later name. So the cut decision, the closed
+     * file's end and the new file's start use the capture time; the sample durations inside a
+     * file are corrected by the muxer once the next frame shows the gap was a late dequeue. */
+    if (s_seg_open && mp4_seg_elapsed_us(&s_seg, t_frame) >= REC_SEGMENT_US) {
+        esp_h264_enc_force_idr(s_enc_param);
+        s_cut_pending = true;
+    }
+
+    esp_h264_enc_in_frame_t in = {
+        .raw_data = {.buffer = s_scaled, .len = REC_OUT_WIDTH * REC_OUT_HEIGHT * 3 / 2},
+        .pts = (uint32_t)(t_us / 1000),
+    };
+    esp_h264_enc_out_frame_t out = {
+        .raw_data = {.buffer = s_h264_out, .len = s_h264_out_size},
+    };
+    if (esp_h264_enc_process(s_enc, &in, &out) != ESP_H264_ERR_OK) {
+        ESP_LOGE(TAG, "h264 encode failed");
+        return;
+    }
+    bool idr = out.frame_type == ESP_H264_FRAME_TYPE_IDR;
+
+    if (idr && (s_cut_pending || !s_seg_open)) {
+        if (s_seg_open) {
+            mp4_seg_end_at(&s_seg, t_frame);    /* this file ends where the next one starts */
+        }
+        close_segment(true);
+        mp4_seg_reset(&s_seg);
+        s_seg_open = true;
+        s_cut_pending = false;
+        s_seg_start_us = t_frame;
+    }
+    if (!s_seg_open) {
+        return;     /* waiting for the first IDR */
+    }
+    if (mp4_seg_add(&s_seg, s_h264_out, out.length, idr, t_us) != ESP_OK) {
+        ESP_LOGE(TAG, "segment full, closing early");
+        close_segment(true);
+        esp_h264_enc_force_idr(s_enc_param);
+    }
+
+    xSemaphoreTake(s_stats_lock, portMAX_DELAY);
+    s_stats.encoded++;
+    s_stats.encoded_bytes += out.length;
+    xSemaphoreGive(s_stats_lock);
+}
+
+/* Frame-length write with a back-off: a sensor bus that times out must not cost the recorder
+ * an I2C timeout on every frame. */
+static void write_vts(int vts)
+{
+    if (s_vts_backoff > 0) {
+        s_vts_backoff--;
+        return;
+    }
+    if (camera_set_vts(vts) == ESP_OK) {
+        s_lock_vts = vts;
+        return;
+    }
+    s_vts_backoff = VTS_BACKOFF_FRAMES;
+    xSemaphoreTake(s_stats_lock, portMAX_DELAY);
+    s_stats.lock_vts_errors++;
+    xSemaphoreGive(s_stats_lock);
+}
+
+static void lock_reset(void)
+{
+    s_lock_f = s_lock_resid = s_lock_avg = 0;
+    s_lock_have_avg = false;
+    s_lock_skips = 0;
+    if (s_lock_vts != OV5647_MODE_VTS) {
+        write_vts(OV5647_MODE_VTS);
+    }
+}
+
+/* Returns how late this frame was dequeued (us) as far as the lock can tell, else 0: an outlier
+ * against a locked phase, in a run no longer than the camera's buffers. Frames are never early,
+ * so a phase behind the grid means a dequeue late by the rest of the period. */
+static int32_t frame_rate_lock(int64_t t_us)
+{
+    if (!timekeep_valid()) {
+        lock_reset();
+        return 0;
+    }
+    /* After a clock step the phase moved: the outliers that follow are not late dequeues. */
+    static uint32_t s_steps_seen;
+    uint32_t steps = timekeep_step_count();
+    if (steps != s_steps_seen) {
+        s_steps_seen = steps;
+        s_lock_skips = s_lock_skips > LOCK_LATE_RUN ? s_lock_skips : LOCK_LATE_RUN;
+    }
+    int64_t e = timekeep_mono_to_epoch_us(t_us) - LOCK_PHASE_US;
+    int32_t phi = (int32_t)(((e % 100000) + 100000) % 100000);
+    if (phi >= 50000) {
+        phi -= 100000;      /* -50..+50 ms; positive = frame later than the grid */
+    }
+    if (s_lock_have_avg && fabsf(phi - s_lock_avg) > LOCK_OUTLIER_US && s_lock_skips < LOCK_REACQUIRE) {
+        s_lock_skips++;
+        if (fabsf(s_lock_avg) >= LOCK_LOCKED_US || s_lock_skips > LOCK_LATE_RUN) {
+            return 0;
+        }
+        int32_t late = (int32_t)lroundf(phi - s_lock_avg);
+        return late < 0 ? late + 100000 : late;
+    }
+    /* After a run of outliers the phase really moved (a clock step): start the average there. */
+    bool reacquire = s_lock_skips >= LOCK_REACQUIRE;
+    s_lock_skips = 0;
+    s_lock_avg = s_lock_have_avg && !reacquire ? s_lock_avg + (phi - s_lock_avg) / 16.0f : (float)phi;
+    s_lock_have_avg = true;
+
+    s_lock_f -= LOCK_KI * phi;
+    s_lock_f = fmaxf(-OV5647_LOCK_MAX_LINES, fminf(OV5647_LOCK_MAX_LINES, s_lock_f));
+    float d = s_lock_f - LOCK_KP * phi + s_lock_resid;
+    int q = (int)lroundf(d);
+    q = q > OV5647_LOCK_MAX_LINES ? OV5647_LOCK_MAX_LINES : q < -OV5647_LOCK_MAX_LINES ? -OV5647_LOCK_MAX_LINES : q;
+    s_lock_resid = fmaxf(-1.0f, fminf(1.0f, d - q));
+    int vts = OV5647_MODE_VTS + q;
+    if (vts != s_lock_vts) {
+        write_vts(vts);
+    }
+
+    xSemaphoreTake(s_stats_lock, portMAX_DELAY);
+    s_stats.lock_phase_us = (int32_t)s_lock_avg;
+    s_stats.lock_lines_x100 = (int32_t)(s_lock_f * 100);
+    s_stats.lock_vts = s_lock_vts;
+    s_stats.locked = fabsf(s_lock_avg) < LOCK_LOCKED_US;
+    xSemaphoreGive(s_stats_lock);
+    return 0;
+}
+
+static void update_frame_stats(int64_t t_us)
+{
+    xSemaphoreTake(s_stats_lock, portMAX_DELAY);
+    if (s_stats.last_frame_mono_us) {
+        uint32_t dt_ms = (uint32_t)((t_us - s_stats.last_frame_mono_us) / 1000);
+        if (dt_ms > 150) {
+            s_stats.frame_gaps++;
+        }
+        if (dt_ms > s_stats.max_interval_ms) {
+            s_stats.max_interval_ms = dt_ms;
+        }
+    }
+    s_stats.frames++;
+    s_stats.last_frame_mono_us = t_us;
+
+    if (!s_win_start_us) {
+        s_win_start_us = t_us;
+    }
+    s_win_frames++;
+    if (t_us - s_win_start_us >= 10000000) {
+        s_stats.fps = (s_win_frames - 1) * 1e6f / (float)(t_us - s_win_start_us);
+        s_win_start_us = t_us;
+        s_win_frames = 1;
+    }
+    xSemaphoreGive(s_stats_lock);
+}
+
+/* Pi parity: no new segment for 60 s while recording means something below is stuck.
+ * Checked every loop, whatever path the frame took (scale or encode failures included). */
+static void check_segment_progress(int64_t now)
+{
+    if (!s_enabled) {
+        s_armed = false;
+        return;
+    }
+    /* 64-bit: written and read under s_stats_lock, so status never sees half an update. */
+    xSemaphoreTake(s_stats_lock, portMAX_DELAY);
+    if (!s_armed) {
+        s_armed = true;
+        s_last_segment_us = now;
+    }
+    bool no_segment = now - s_last_segment_us > NO_SEGMENT_REBOOT_US;
+    if (no_segment) {
+        s_last_segment_us = now;    /* fault reboots exhausted: report, check again later */
+    }
+    xSemaphoreGive(s_stats_lock);
+    if (no_segment) {
+        fault_reboot("recording but no segment for 60 s");
+    }
+    if (s_queue_stuck) {
+        s_queue_stuck = false;
+        s_handoff_stuck_since = 0;
+        fault_reboot("segment queue stuck for 5 min");
+    }
+}
+
+static void recorder_task(void *arg)
+{
+    camera_info_t cam;
+    camera_get_info(&cam);
+    int64_t last_frame_us = esp_timer_get_time();
+
+    while (true) {
+        /* A hang in the PPA, encoder or a lock resets the chip, unless hangs already did so
+         * MAX_FAULT_REBOOTS times in a row: then run unwatched until a segment succeeds. */
+        if (!s_wdt_on && s_fault_reboots < MAX_FAULT_REBOOTS) {
+            s_wdt_on = esp_task_wdt_add(NULL) == ESP_OK;
+        }
+        if (s_wdt_on) {
+            esp_task_wdt_reset();
+        }
+        camera_frame_t f;
+        if (camera_get_frame(&f) != ESP_OK) {
+            int64_t now = esp_timer_get_time();
+            xSemaphoreTake(s_stats_lock, portMAX_DELAY);
+            s_stats.camera_timeouts++;
+            xSemaphoreGive(s_stats_lock);
+            ESP_LOGW(TAG, "no frame from camera");
+            if (now - last_frame_us > STALL_REBOOT_US) {
+                fault_reboot("camera stalled for 30 s");
+                last_frame_us = now;
+            }
+            check_segment_progress(now);
+            continue;
+        }
+        int64_t t_us = esp_timer_get_time();
+        last_frame_us = t_us;
+        update_frame_stats(t_us);
+        int32_t late_us = frame_rate_lock(t_us);
+        check_segment_progress(t_us);
+
+        uint32_t snap_seq = __atomic_load_n(&s_snap_req_seq, __ATOMIC_ACQUIRE);
+        bool snap = snap_seq != s_snap_done_seq;
+        bool snap_full = s_snap_full;
+        int snap_quality = s_snap_quality;
+        if (snap && snap_full) {
+            serve_snapshot(f.data, cam.width, cam.height, PPA_COLOR_RANGE_LIMIT, snap_seq, snap_quality);
+        }
+        bool need_scaled = s_enabled || s_was_enabled || (snap && !snap_full);
+        esp_err_t scaled = need_scaled ? scale_frame(&f, &cam) : ESP_FAIL;
+        camera_put_frame(&f);   /* hand the buffer back before encoding */
+
+        if (need_scaled && scaled != ESP_OK) {
+            ESP_LOGE(TAG, "scale failed: %s", esp_err_to_name(scaled));
+            continue;
+        }
+        if (snap && !snap_full) {
+            serve_snapshot(s_scaled, REC_OUT_WIDTH, REC_OUT_HEIGHT, PPA_COLOR_RANGE_LIMIT, snap_seq, snap_quality);
+        }
+        if (need_scaled) {
+            encode_frame(t_us, t_us - late_us);
+        }
+    }
+}
+
+static void fault_count_boot(void)
+{
+    static bool counted;
+    if (counted) {
+        return;
+    }
+    counted = true;
+    if (s_fault_magic != FAULT_MAGIC) {     /* power-on: RTC no-init memory holds garbage */
+        s_fault_magic = FAULT_MAGIC;
+        s_fault_reboots = 0;
+    } else {
+        /* Watchdog and panic resets count as fault reboots too, so a hang that recurs on
+         * every boot stops resetting after MAX_FAULT_REBOOTS (counter clears on a good segment). */
+        esp_reset_reason_t why = esp_reset_reason();
+        if (why == ESP_RST_TASK_WDT || why == ESP_RST_INT_WDT || why == ESP_RST_WDT || why == ESP_RST_PANIC) {
+            s_fault_reboots++;
+        }
+    }
+}
+
+void recorder_start_failed(const char *why)
+{
+    fault_count_boot();
+    if (s_fault_reboots >= MAX_FAULT_REBOOTS) {
+        ESP_LOGE(TAG, "%s; %d fault reboots in a row, not rebooting again", why, MAX_FAULT_REBOOTS);
+        if (s_stats_lock) {     /* the encoder failed after the stats existed: report it like a dead camera */
+            xSemaphoreTake(s_stats_lock, portMAX_DELAY);
+            s_stats.camera_failed = true;
+            xSemaphoreGive(s_stats_lock);
+        }
+        return;
+    }
+    s_fault_reboots++;
+    ESP_LOGE(TAG, "%s, rebooting (%" PRIu32 "/%d)", why, s_fault_reboots, MAX_FAULT_REBOOTS);
+    camera_write_reg(0x0103, 0x01);     /* sensor software reset, if it answers at all */
+    segq_prepare_restart(5000);
+    esp_restart();
+}
+
+esp_err_t recorder_start(void)
+{
+    fault_count_boot();
+    s_stats_lock = xSemaphoreCreateMutex();
+    s_snap_lock = xSemaphoreCreateMutex();
+    s_snap_done = xSemaphoreCreateBinary();
+    ESP_RETURN_ON_FALSE(s_stats_lock && s_snap_lock && s_snap_done, ESP_ERR_NO_MEM, TAG, "sync objects");
+    ESP_RETURN_ON_ERROR(init_encoder(), TAG, "encoder init");
+
+    BaseType_t ok = xTaskCreatePinnedToCore(recorder_task, "recorder", TASK_STACK, NULL, TASK_PRIO, NULL, 1);
+    ESP_RETURN_ON_FALSE(ok == pdPASS, ESP_ERR_NO_MEM, TAG, "task");
+    s_started = true;
+    if (s_fault_reboots) {
+        ESP_LOGW(TAG, "started after %" PRIu32 " fault reboot(s)", s_fault_reboots);
+    }
+    ESP_LOGI(TAG, "recording %dx%d H.264 @ %d fps, GOP %d, QP %d-%d, %d s segments",
+             REC_OUT_WIDTH, REC_OUT_HEIGHT, REC_FPS, REC_GOP, REC_QP_MIN, REC_QP_MAX, REC_SEGMENT_US / 1000000);
+    return ESP_OK;
+}
+
+void recorder_set_enabled(bool on)
+{
+    s_enabled = on;
+}
+
+bool recorder_started(void)
+{
+    return s_started;
+}
+
+void recorder_get_stats(recorder_stats_t *out)
+{
+    if (!s_stats_lock) {    /* camera never came up, so the recorder was not started */
+        memset(out, 0, sizeof(*out));
+        out->enabled = s_enabled;
+        out->camera_failed = true;
+        out->fault_reboots = s_fault_reboots;
+        return;
+    }
+    int64_t now = esp_timer_get_time();
+    xSemaphoreTake(s_stats_lock, portMAX_DELAY);
+    *out = s_stats;
+    out->enabled = s_enabled;
+    int64_t last_segment_us = s_last_segment_us;
+    bool armed = s_armed;
+    xSemaphoreGive(s_stats_lock);
+    out->last_frame_age_ms = out->last_frame_mono_us ? (uint32_t)((now - out->last_frame_mono_us) / 1000) : UINT32_MAX;
+    /* Until the task loop sees the first frame after a Start, s_last_segment_us is still from before
+     * the stop: report the restart instead of a stale age. */
+    out->last_segment_age_ms = out->enabled && !armed ? 0 :
+                               last_segment_us ? (uint32_t)((now - last_segment_us) / 1000) : UINT32_MAX;
+    out->fault_reboots = s_fault_reboots;
+}
+
+esp_err_t recorder_snapshot(bool full, int quality, recorder_jpeg_cb_t cb, void *ctx)
+{
+    ESP_RETURN_ON_FALSE(s_snap_lock && s_started, ESP_ERR_INVALID_STATE, TAG, "not started");
+    xSemaphoreTake(s_snap_lock, portMAX_DELAY);
+    xSemaphoreTake(s_snap_done, 0);     /* clear a stale give */
+    uint32_t seq = s_snap_req_seq + 1;
+    s_snap_full = full;
+    s_snap_quality = quality;
+    __atomic_store_n(&s_snap_req_seq, seq, __ATOMIC_RELEASE);
+
+    esp_err_t ret = ESP_ERR_TIMEOUT;
+    int64_t deadline = esp_timer_get_time() + 3000000;
+    while (esp_timer_get_time() < deadline) {
+        if (xSemaphoreTake(s_snap_done, pdMS_TO_TICKS(200)) == pdTRUE &&
+            __atomic_load_n(&s_snap_done_seq, __ATOMIC_ACQUIRE) == seq) {
+            ret = s_snap_result;
+            if (ret == ESP_OK) {
+                ret = cb(s_jpeg_out, s_snap_len, ctx);
+            }
+            break;
+        }
+    }
+    xSemaphoreGive(s_snap_lock);
+    return ret;
+}

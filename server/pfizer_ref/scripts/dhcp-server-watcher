@@ -1,0 +1,64 @@
+#!/bin/bash
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+SERVER_CONF="$SCRIPT_DIR/../server.conf"
+
+LAN_IFACE=""
+if [ -f "$SERVER_CONF" ]; then
+    LAN_IFACE=$(grep '^LAN_IFACE=' "$SERVER_CONF" | cut -d= -f2 | tr -d '"')
+fi
+if [ -z "$LAN_IFACE" ]; then
+    LAN_IFACE=$(grep '^INTERFACESv4=' /etc/default/isc-dhcp-server 2>/dev/null | cut -d= -f2 | tr -d '"')
+fi
+[ -n "$LAN_IFACE" ] || { echo "dhcp-server-watcher: LAN_IFACE not found in $SERVER_CONF or /etc/default/isc-dhcp-server" >&2; exit 1; }
+
+INTERVAL=${DOME_DHCP_WATCH_INTERVAL:-30}
+CABLE_SWAP_ALERT="/var/log/pfi-server/cable_swap_alert.txt"
+echo "dhcp-server-watcher: watching $LAN_IFACE every ${INTERVAL}s" >&2
+
+LAN_MAC=""
+if [ -f "$SERVER_CONF" ]; then
+    LAN_MAC=$(grep '^LAN_MAC=' "$SERVER_CONF" | cut -d= -f2 | tr -d '"')
+fi
+
+STOPPED_BY_WATCHER=false
+while true; do
+    sleep "$INTERVAL"
+
+    # Detect cable swap: MAC mismatch or 192.168.4.1 gone from the LAN interface
+    CABLE_SWAPPED=false
+    if [ -n "$LAN_MAC" ]; then
+        CURRENT_MAC=$(cat "/sys/class/net/$LAN_IFACE/address" 2>/dev/null || true)
+        if [ "$CURRENT_MAC" != "$LAN_MAC" ]; then
+            echo "dhcp-server-watcher: MAC mismatch on $LAN_IFACE (expected $LAN_MAC, got $CURRENT_MAC)" >&2
+            CABLE_SWAPPED=true
+        fi
+    fi
+    if ! ip -4 addr show "$LAN_IFACE" 2>/dev/null | grep -q '192\.168\.4\.1'; then
+        echo "dhcp-server-watcher: 192.168.4.1 not assigned to $LAN_IFACE" >&2
+        CABLE_SWAPPED=true
+    fi
+    if [ "$CABLE_SWAPPED" = true ]; then
+        [ -f "$CABLE_SWAP_ALERT" ] || echo "Network cable swap detected. Please check the cables." > "$CABLE_SWAP_ALERT"
+        continue
+    else
+        rm -f "$CABLE_SWAP_ALERT"
+    fi
+
+    if "$SCRIPT_DIR/check_dhcp_probe.py" "$LAN_IFACE"; then
+        if [ "$STOPPED_BY_WATCHER" = true ]; then
+            echo "dhcp-server-watcher: network clean on $LAN_IFACE -- restarting isc-dhcp-server" >&2
+            systemctl start isc-dhcp-server && STOPPED_BY_WATCHER=false
+        elif ! systemctl is-active --quiet isc-dhcp-server; then
+            echo "dhcp-server-watcher: isc-dhcp-server not running on clean network -- starting" >&2
+            systemctl start isc-dhcp-server
+        fi
+    else
+        if systemctl is-active --quiet isc-dhcp-server; then
+            echo "dhcp-server-watcher: rogue DHCP on $LAN_IFACE — stopping isc-dhcp-server" >&2
+            systemctl stop isc-dhcp-server
+        fi
+        [ -f "$CABLE_SWAP_ALERT" ] || echo "Network cable swap detected. Please check the cables." > "$CABLE_SWAP_ALERT"
+        STOPPED_BY_WATCHER=true
+    fi
+done
+

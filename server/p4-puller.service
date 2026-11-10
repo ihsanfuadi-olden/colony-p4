@@ -1,0 +1,19 @@
+[Unit]
+Description=Pull recordings from ESP32-P4 domes
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Install like the Pfizer services (install.sh), as the server user, not root:
+#   sed -e "s|@SERVER_USER@|$SUDO_USER|g; s|@APP_PATH@|$APP_PATH|g" services/p4-puller.service \
+#       > /etc/systemd/system/p4-puller.service
+User=@SERVER_USER@
+WorkingDirectory=@APP_PATH@
+# Optional: DOME_TOKEN=<16-64 printable characters, no spaces, quotes or backslashes>; onboarding (setup_p4_dome.py, the GUI's Add) sets it on new domes
+EnvironmentFile=-/etc/default/p4-puller
+ExecStart=@APP_PATH@/.venv/bin/python3 @APP_PATH@/services/p4_puller.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,66 @@
+# Waveshare ESP32-P4-ETH (ESP32-P4NRW32, 32 MB PSRAM, IP101 PHY)
+CONFIG_IDF_TARGET="esp32p4"
+CONFIG_IDF_EXPERIMENTAL_FEATURES=y
+
+# Dev boards ship with ESP32-P4 v1.3 silicon (esptool: "revision v1.3")
+CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
+CONFIG_ESP32P4_REV_MIN_100=y
+
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+# Two OTA slots so firmware can be updated over the network later, plus a core dump area
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+# A new OTA image must confirm itself (ota.c) or the bootloader reverts to the previous one
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
+
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_SPEED_200M=y
+CONFIG_CACHE_L2_CACHE_256KB=y
+CONFIG_CACHE_L2_CACHE_LINE_128B=y
+
+CONFIG_FREERTOS_HZ=1000
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+# Run code from PSRAM so other tasks keep running while flash is written (OTA, NVS)
+CONFIG_SPIRAM_XIP_FROM_PSRAM=y
+
+# Task watchdog resets the chip if the recorder hangs (PPA, encoder, a stuck lock)
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=30
+CONFIG_ESP_TASK_WDT_PANIC=y
+# Headroom for the log ring-buffer hook in system tasks that log
+CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
+CONFIG_LWIP_TCPIP_TASK_STACK_SIZE=4096
+CONFIG_ESP_TIMER_TASK_STACK_SIZE=4096
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+# Ethernet: internal EMAC, RMII, 50 MHz ref clock in on GPIO50 (IDF P4 defaults)
+CONFIG_ETH_USE_ESP32_EMAC=y
+
+# Camera: OV5647 on MIPI-CSI with the P4 ISP pipeline
+CONFIG_CAMERA_OV5647=y
+CONFIG_CAMERA_OV5647_AUTO_DETECT_MIPI_INTERFACE_SENSOR=y
+# 2x2 binned mode reading a 2560x1920 window (~98.8% of the Pi's full 2592x1944 FoV)
+CONFIG_CAMERA_OV5647_MIPI_RAW10_1280X960_BINNING_45FPS=y
+CONFIG_CAMERA_OV5647_MIPI_DEFAULT_FMT_RAW10_1280X960_BINNING_45FPS=y
+CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER=y
+# Espressif's OV5647 tuning with saturation 0: grayscale output, as the Pi's record.sh (saturation=0)
+CONFIG_CAMERA_OV5647_CUSTOMIZED_IPA_JSON_CONFIGURATION_FILE=y
+CONFIG_CAMERA_OV5647_CUSTOMIZED_IPA_JSON_CONFIGURATION_FILE_PATH="ipa/ov5647_dome.json"
+
+# SD card: long file names (segment names are ~34 chars), larger write blocks
+CONFIG_FATFS_LFN_HEAP=y
+CONFIG_FATFS_MAX_LFN=255
+CONFIG_FATFS_VFS_FSTAT_BLKSIZE=4096
+
+# Link-local fallback when the server's DHCP is down (unique per MAC, conflict-checked)
+CONFIG_LWIP_AUTOIP=y
+CONFIG_LWIP_AUTOIP_TRIES=3
+
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=65535
+CONFIG_LWIP_TCP_WND_DEFAULT=65535
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
+# http_api.c sets TCP_NODELAY on every connection; this option would switch it off again after
+# an error reply
+# CONFIG_HTTPD_ERR_RESP_NO_DELAY is not set

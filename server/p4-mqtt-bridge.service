@@ -1,0 +1,20 @@
+[Unit]
+Description=Publish this server's ESP32-P4 domes on the Gen2 MQTT topics (one connection per rack)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Install like p4-puller.service (as the server user):
+#   sed -e "s|@SERVER_USER@|$SUDO_USER|g; s|@APP_PATH@|$APP_PATH|g" services/p4-mqtt-bridge.service \
+#       > /etc/systemd/system/p4-mqtt-bridge.service
+# /etc/default/p4-mqtt-bridge: RACK_ID=<client id of this server>, MQTT_BROKER_IP=<endpoint>,
+#   MQTT_BROKER_PORT=8883, MQTT_CA_CERTS=, MQTT_CERTFILE=, MQTT_KEYFILE=, optional DOME_TOKEN=
+User=@SERVER_USER@
+WorkingDirectory=@APP_PATH@
+EnvironmentFile=/etc/default/p4-mqtt-bridge
+ExecStart=@APP_PATH@/.venv/bin/python3 @APP_PATH@/services/p4_mqtt_bridge.py --rack ${RACK_ID}
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,33 @@
+#!/bin/bash
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+SERVER_CONF="$SCRIPT_DIR/../server.conf"
+
+LAN_IFACE=""
+if [ -f "$SERVER_CONF" ]; then
+    LAN_IFACE=$(grep '^LAN_IFACE=' "$SERVER_CONF" | cut -d= -f2 | tr -d '"')
+fi
+if [ -z "$LAN_IFACE" ]; then
+    LAN_IFACE=$(grep '^INTERFACESv4=' /etc/default/isc-dhcp-server 2>/dev/null | cut -d= -f2 | tr -d '"')
+fi
+[ -n "$LAN_IFACE" ] || { echo "dhcp-server-guard: LAN_IFACE not found in $SERVER_CONF or /etc/default/isc-dhcp-server" >&2; exit 1; }
+
+LAN_MAC=""
+if [ -f "$SERVER_CONF" ]; then
+    LAN_MAC=$(grep '^LAN_MAC=' "$SERVER_CONF" | cut -d= -f2 | tr -d '"')
+fi
+
+if [ -n "$LAN_MAC" ]; then
+    CURRENT_MAC=$(cat "/sys/class/net/$LAN_IFACE/address" 2>/dev/null || true)
+    if [ "$CURRENT_MAC" != "$LAN_MAC" ]; then
+        echo "dhcp-server-guard: MAC mismatch on $LAN_IFACE (expected $LAN_MAC, got $CURRENT_MAC) -- refusing to start" >&2
+        exit 1
+    fi
+fi
+
+if ! ip -4 addr show "$LAN_IFACE" 2>/dev/null | grep -q '192\.168\.4\.1'; then
+    echo "dhcp-server-guard: 192.168.4.1 not assigned to $LAN_IFACE -- refusing to start" >&2
+    exit 1
+fi
+
+exec "$SCRIPT_DIR/check_dhcp_probe.py" "$LAN_IFACE"
+
