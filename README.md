@@ -168,5 +168,6 @@ Everything lives under `/sdcard/p4dome/` (nothing else on the card is touched):
 | `tools/colorbars.py` | Sensor colour-bar test pattern check (Bayer order) |
 | `tools/yuv_levels.py` | Raw Y levels of a recorded frame (range check) |
 | `tools/regdump.py` | Read groups of sensor registers |
+| `tools/camera_config.py` | Web page with a slider and a reset button per camera setting (exposure, gain, ISP look) and a reset all |
 | `tools/pfizer_concat_test.py` | Runs the unmodified Pfizer concat service on pulled segments |
 | `tools/make_pfizer_p4.py` | Regenerates `server/pfizer_p4` and the diff from `pfizer_ref` (`--check`: fails if stale) |
