@@ -7,6 +7,7 @@
 #include "driver/jpeg_encode.h"
 #include "driver/ppa.h"
 #include "esp_attr.h"
+#include "esp_cache.h"
 #include "esp_check.h"
 #include "esp_h264_alloc.h"
 #include "esp_h264_enc_single_hw.h"
@@ -179,6 +180,20 @@ static esp_err_t scale_frame(const camera_frame_t *f, const camera_info_t *cam)
         .mode = PPA_TRANS_MODE_BLOCKING,
     };
     return ppa_do_scale_rotate_mirror(s_ppa, &op);
+}
+
+/* Grayscale: sets every chroma byte of the scaled frame to 128, as the Pi's recorder does. The ISP's
+ * YUV conversion leaves U at 127 on most pixels even with saturation 0 (V is 128), which showed as
+ * a Cb difference from the reference. The frame is packed YUV420 (O_UYY_E_VYY): U or V is the
+ * first of every 3 bytes, on odd and even lines. The CPU writes it, so it is flushed before the
+ * H.264 encoder reads it. */
+static void neutralise_chroma(void)
+{
+    const uint32_t n = REC_OUT_WIDTH * REC_OUT_HEIGHT * 3 / 2;
+    for (uint32_t i = 0; i < n; i += 3) {
+        s_scaled[i] = 128;
+    }
+    esp_cache_msync(s_scaled, s_scaled_size, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
 }
 
 /* YUV420 -> RGB565 on the PPA, then hardware JPEG (IDF 5.5.5's JPEG encoder has no YUV420 input). */
@@ -561,6 +576,9 @@ static void recorder_task(void *arg)
         if (need_scaled && scaled != ESP_OK) {
             ESP_LOGE(TAG, "scale failed: %s", esp_err_to_name(scaled));
             continue;
+        }
+        if (need_scaled) {
+            neutralise_chroma();
         }
         if (snap && !snap_full) {
             serve_snapshot(s_scaled, REC_OUT_WIDTH, REC_OUT_HEIGHT, PPA_COLOR_RANGE_LIMIT, snap_seq, snap_quality);

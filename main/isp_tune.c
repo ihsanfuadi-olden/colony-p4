@@ -185,6 +185,23 @@ static esp_err_t apply(const isp_tune_t *t, const isp_tune_t *prev)
     return err == ESP_OK ? ESP_OK : ESP_FAIL;
 }
 
+/* Grayscale: forces the ISP colour block to saturation 0 and hue 0 and logs what it reads back.
+ * The IPA tuning (ipa/ov5647_dome.json) is meant to do this, but the recorded U plane sat at 127
+ * instead of 128, so the dome does not rely on it alone. */
+static esp_err_t set_grayscale(void)
+{
+    esp_err_t err = set_ctrl(V4L2_CID_SATURATION, NULL, 0, 0);
+    err |= set_ctrl(V4L2_CID_HUE, NULL, 0, 0);
+    struct v4l2_ext_control c[2] = {{.id = V4L2_CID_SATURATION}, {.id = V4L2_CID_HUE}};
+    struct v4l2_ext_controls cs = {.ctrl_class = V4L2_CID_USER_CLASS, .count = 2, .controls = c};
+    if (ioctl(s_fd, VIDIOC_G_EXT_CTRLS, &cs) == 0) {
+        ESP_LOGI(TAG, "ISP colour: saturation %d, hue %d", (int)c[0].value, (int)c[1].value);
+    } else {
+        ESP_LOGW(TAG, "ISP colour: read back failed (errno %d)", errno);
+    }
+    return err == ESP_OK ? ESP_OK : ESP_FAIL;
+}
+
 /* The defaults are not stored: the key is erased, so the dome follows the firmware's defaults. */
 static esp_err_t store(const isp_tune_t *t)
 {
@@ -252,6 +269,7 @@ esp_err_t isp_tune_start(void)
     s_fd = open(ESP_VIDEO_ISP1_DEVICE_NAME, O_RDWR);
     ESP_RETURN_ON_FALSE(s_fd >= 0, ESP_FAIL, TAG, "open %s failed (errno %d)", ESP_VIDEO_ISP1_DEVICE_NAME, errno);
     esp_err_t err = apply(&s_tune, NULL);
+    err |= set_grayscale();
     s_applied = err == ESP_OK;
     ESP_LOGI(TAG, "%s: denoise %u, sharpen %.2f above %u, demosaic %.2f, colour matrix %.2f, gamma %.2f "
              "to white %u, contrast %u, brightness %d%s", isp_tune_same(&s_tune, &DEFAULTS) ? "defaults" : "stored",
