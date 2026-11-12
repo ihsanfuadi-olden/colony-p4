@@ -31,6 +31,8 @@
 #define REC_SHARP_CORE_DIV  9           /*   core = REC_SHARP_CORE + luma / REC_SHARP_CORE_DIV (bright areas are noisier) */
 #define REC_SHARP_LIMIT     12          /* sharpening may overshoot the 4-neighbour range by at most this (no halos) */
 #define REC_TF_THRESH       7           /* temporal filter: a luma change below this is noise and is averaged (x1/4 per frame) */
+#define REC_MOT_FRAMES      4           /* a pixel that moved is treated as un-denoised for this many frames */
+#define REC_MOT_CORE        8           /* extra sharpen noise floor on those pixels (their grain is not averaged yet) */
 #define REC_DESPIKE_T       6           /* an isolated pixel may differ from its 4 neighbours by at most this */
 #define REC_BITRATE         4000000     /* high enough that the QP bounds, not the bitrate, decide quality */
 /* segq's MIN_FREE_PSRAM_BLOCK is sized for two of these. Above about 2.4 Mbps a segment closes early
@@ -79,6 +81,7 @@ static TaskHandle_t s_helper;
 static SemaphoreHandle_t s_helper_done;
 static volatile int s_job_pass;
 static void helper_task(void *arg);
+static uint8_t *s_mot;                 /* frames left in which this pixel's temporal average is still settling after motion */
 static uint16_t *s_tf;                 /* recursive temporal average of the luma, 1/16 levels */
 static uint8_t *s_luma;                /* luma plane copy for the sharpen pass (640x480) */
 static uint32_t s_scaled_size;
@@ -151,7 +154,8 @@ static esp_err_t init_encoder(void)
     ESP_RETURN_ON_FALSE(s_helper_done && xTaskCreatePinnedToCore(helper_task, "rec_helper", 4096, NULL, 5, &s_helper, 0) == pdPASS,
                         ESP_ERR_NO_MEM, TAG, "helper task");
     s_tf = heap_caps_calloc(REC_OUT_WIDTH * REC_OUT_HEIGHT, 2, MALLOC_CAP_SPIRAM);
-    ESP_RETURN_ON_FALSE(s_scaled && s_h264_out && s_luma && s_tf, ESP_ERR_NO_MEM, TAG, "encoder buffers");
+    s_mot = heap_caps_calloc(1, REC_OUT_WIDTH * REC_OUT_HEIGHT, MALLOC_CAP_SPIRAM);
+    ESP_RETURN_ON_FALSE(s_scaled && s_h264_out && s_luma && s_tf && s_mot, ESP_ERR_NO_MEM, TAG, "encoder buffers");
 
     ppa_client_config_t ppa_cfg = {.oper_type = PPA_OPERATION_SRM, .max_pending_trans_num = 1};
     ESP_RETURN_ON_ERROR(ppa_register_client(&ppa_cfg, &s_ppa), TAG, "ppa client");
@@ -192,8 +196,19 @@ static void gather_rows(int r0, int r1)
             for (int k = 0; k < 2; k++) {
                 const int x = 2 * g + k, o = b + 3 * k + 1;
                 const int c16 = (i0[o] + i0[o + 1] + i1[o] + i1[o + 1]) << 2;       /* 4 pixels, x16 / 4 */
-                const int d = c16 - st[x];
-                st[x] = (d > REC_TF_THRESH * 16 || d < -REC_TF_THRESH * 16) ? c16 : st[x] + (d >> 2);   /* motion restarts it */
+                const int d = c16 - st[x], ad = d < 0 ? -d : d;
+                uint8_t *m = s_mot + r * W + x;
+                /* The average follows a change by 1/4 per frame; the share grows smoothly to 1 (a restart)
+                 * between REC_TF_THRESH and twice that, so there is no step for faint motion to flip across,
+                 * which showed as patches. */
+                const int t16 = REC_TF_THRESH * 16;
+                const int a16 = ad <= t16 ? 4 : (ad >= 2 * t16 ? 16 : 4 + (ad - t16) * 12 / t16);
+                st[x] += (d * a16) >> 4;
+                if (ad > t16) {
+                    *m = REC_MOT_FRAMES;
+                } else if (*m) {
+                    (*m)--;
+                }
                 l[x] = (st[x] + 8) >> 4;
             }
         }
@@ -225,7 +240,30 @@ static void sharpen_rows(int r0, int r1)
             } else if (v < nmin - REC_DESPIKE_T) {
                 v = nmin - REC_DESPIKE_T;
             }
-            const int core = REC_SHARP_CORE + v / REC_SHARP_CORE_DIV;
+            int core = REC_SHARP_CORE + v / REC_SHARP_CORE_DIV;
+            /* Moving: the grain here is not averaged yet, so smooth it and sharpen less. The flag is the
+             * largest within 2 pixels (not per pixel), so the treatment covers a whole patch and does not
+             * speckle. */
+            {
+                const uint8_t *m0 = s_mot + r * W;
+                const uint8_t *mu = s_mot + (r > 0 ? r - 1 : 0) * W, *md = s_mot + (r < H - 1 ? r + 1 : H - 1) * W;
+                const uint8_t *mu2 = s_mot + (r > 1 ? r - 2 : 0) * W, *md2 = s_mot + (r < H - 2 ? r + 2 : H - 1) * W;
+                int m = m0[x];
+                if (m0[xl] > m) m = m0[xl];
+                if (m0[xr] > m) m = m0[xr];
+                if (m0[xl2] > m) m = m0[xl2];
+                if (m0[xr2] > m) m = m0[xr2];
+                if (mu[x] > m) m = mu[x];
+                if (md[x] > m) m = md[x];
+                if (mu2[x] > m) m = mu2[x];
+                if (md2[x] > m) m = md2[x];
+                if (m) {
+                    /* 1-2-1 kernel over the 3x3 block */
+                    const int dg = u[xl] + u[xr] + d[xl] + d[xr];
+                    v = (4 * v + 2 * (n0 + n1 + n2 + n3) + dg + 8) >> 4;
+                    core += REC_MOT_CORE;
+                }
+            }
             const int lap = 4 * v - n0 - n1 - n2 - n3;
             const int lap2 = 4 * v - u2[x] - d2[x] - c[xl2] - c[xr2];
             int add = 0;
