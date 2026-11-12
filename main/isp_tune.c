@@ -27,15 +27,15 @@ static const char *TAG = "isp_tune";
 /* The look ipa/ov5647_dome.json produced before these moved here. One difference remains: the
  * IPA used no colour matrix while the mean luma was below 28, which needs its statistics. */
 static const isp_tune_t DEFAULTS = {
-    .denoise = 5,
-    .sharpen = 0.625f,
-    .sharpen_floor = 10,
-    .demosaic = 0.0f,
-    .color_matrix = 1.0f,
-    .gamma = 0.7205f,       /* the JSON said 0.72; this reproduces its table's rounding at every point */
-    .contrast = 134,
-    .brightness = 0,
-    .white_point = 240,
+    .denoise = 2,
+    .sharpen = 0.5f,
+    .sharpen_floor = 6,
+    .demosaic = 0.5f,
+    .color_matrix = 0.0f,   /* the image is grayscale, so the matrix only adds noise */
+    .gamma = 0.745f,
+    .contrast = 182,
+    .brightness = -33,
+    .white_point = 192,
 };
 
 /* Espressif's OV5647 colour matrix (rows sum to 1, so grey stays grey, but it amplifies the

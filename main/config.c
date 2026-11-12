@@ -8,8 +8,8 @@
 
 #define NVS_NS "dome"
 
-/* Pi recorder parity: fixed 30 ms exposure at base gain. */
-#define DEFAULT_EXPOSURE_US 30000
+/* 90 ms at base gain, matching the tuned ISP defaults in isp_tune.c. */
+#define DEFAULT_EXPOSURE_US 90000
 #define DEFAULT_GAIN_X16    16
 #define DEFAULT_BAYER       ESP_CAM_SENSOR_BAYER_BGGR
 
