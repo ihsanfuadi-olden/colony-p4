@@ -16,8 +16,8 @@
 #define REC_OUT_HEIGHT  480
 #define REC_SEGMENT_US  10000000
 #define REC_GOP         10
-#define REC_QP_MIN      25      /* Pi recorder: h264_minimum_qp_value=25 */
-#define REC_QP_MAX      28      /* Pi recorder: h264_maximum_qp_value=28 */
+#define REC_QP_MIN      14      /* lower QP keeps more detail (was 25) */
+#define REC_QP_MAX      20      /* was 28 */
 
 typedef struct {
     bool enabled;

@@ -28,14 +28,14 @@ static const char *TAG = "isp_tune";
  * IPA used no colour matrix while the mean luma was below 28, which needs its statistics. */
 static const isp_tune_t DEFAULTS = {
     .denoise = 2,
-    .sharpen = 0.5f,
+    .sharpen = 0.5f,        /* higher gains put black dots in clipped white areas and white noise in bright ones, for no detail gain */
     .sharpen_floor = 6,
     .demosaic = 0.5f,
     .color_matrix = 0.0f,   /* the image is grayscale, so the matrix only adds noise */
-    .gamma = 0.745f,
-    .contrast = 182,
-    .brightness = -33,
-    .white_point = 192,
+    .gamma = 0.8f,
+    .contrast = 218,
+    .brightness = -50,
+    .white_point = 138,
 };
 
 /* Espressif's OV5647 colour matrix (rows sum to 1, so grey stays grey, but it amplifies the
