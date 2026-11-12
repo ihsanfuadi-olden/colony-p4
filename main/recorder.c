@@ -25,6 +25,13 @@
 #include "timekeep.h"
 
 #define REC_FPS             10
+#define REC_SHARP_A         90          /* sharpen gain x64 on the distance-1 Laplacian (64 = 1.0) */
+#define REC_SHARP_A2        52          /* gain x64 on the distance-2 Laplacian (mid band) */
+#define REC_SHARP_CORE      5           /* Laplacian below core is noise and is left alone; core grows with luma: */
+#define REC_SHARP_CORE_DIV  9           /*   core = REC_SHARP_CORE + luma / REC_SHARP_CORE_DIV (bright areas are noisier) */
+#define REC_SHARP_LIMIT     12          /* sharpening may overshoot the 4-neighbour range by at most this (no halos) */
+#define REC_TF_THRESH       7           /* temporal filter: a luma change below this is noise and is averaged (x1/4 per frame) */
+#define REC_DESPIKE_T       6           /* an isolated pixel may differ from its 4 neighbours by at most this */
 #define REC_BITRATE         4000000     /* high enough that the QP bounds, not the bitrate, decide quality */
 /* segq's MIN_FREE_PSRAM_BLOCK is sized for two of these. Above about 2.4 Mbps a segment closes early
  * (bench maximum so far 2.15 MB per segment). */
@@ -68,6 +75,12 @@ static esp_h264_enc_handle_t s_enc;
 static esp_h264_enc_param_handle_t s_enc_param;
 static ppa_client_handle_t s_ppa;
 static uint8_t *s_scaled;
+static TaskHandle_t s_helper;
+static SemaphoreHandle_t s_helper_done;
+static volatile int s_job_pass;
+static void helper_task(void *arg);
+static uint16_t *s_tf;                 /* recursive temporal average of the luma, 1/16 levels */
+static uint8_t *s_luma;                /* luma plane copy for the sharpen pass (640x480) */
 static uint32_t s_scaled_size;
 static uint8_t *s_h264_out;
 static uint32_t s_h264_out_size;
@@ -133,7 +146,12 @@ static esp_err_t init_encoder(void)
     s_scaled = esp_h264_aligned_calloc(CACHE_ALIGN, 1, REC_OUT_WIDTH * REC_OUT_HEIGHT * 3 / 2,
                                        &s_scaled_size, MALLOC_CAP_SPIRAM);
     s_h264_out = esp_h264_aligned_calloc(CACHE_ALIGN, 1, H264_OUT_CAP, &s_h264_out_size, MALLOC_CAP_SPIRAM);
-    ESP_RETURN_ON_FALSE(s_scaled && s_h264_out, ESP_ERR_NO_MEM, TAG, "encoder buffers");
+    s_luma = heap_caps_calloc(1, REC_OUT_WIDTH * REC_OUT_HEIGHT, MALLOC_CAP_SPIRAM);
+    s_helper_done = xSemaphoreCreateBinary();
+    ESP_RETURN_ON_FALSE(s_helper_done && xTaskCreatePinnedToCore(helper_task, "rec_helper", 4096, NULL, 5, &s_helper, 0) == pdPASS,
+                        ESP_ERR_NO_MEM, TAG, "helper task");
+    s_tf = heap_caps_calloc(REC_OUT_WIDTH * REC_OUT_HEIGHT, 2, MALLOC_CAP_SPIRAM);
+    ESP_RETURN_ON_FALSE(s_scaled && s_h264_out && s_luma && s_tf, ESP_ERR_NO_MEM, TAG, "encoder buffers");
 
     ppa_client_config_t ppa_cfg = {.oper_type = PPA_OPERATION_SRM, .max_pending_trans_num = 1};
     ESP_RETURN_ON_ERROR(ppa_register_client(&ppa_cfg, &s_ppa), TAG, "ppa client");
@@ -180,6 +198,104 @@ static esp_err_t scale_frame(const camera_frame_t *f, const camera_info_t *cam)
         .mode = PPA_TRANS_MODE_BLOCKING,
     };
     return ppa_do_scale_rotate_mirror(s_ppa, &op);
+}
+
+/* Light sharpen of the scaled luma, brightness-aware. The ISP's own sharpener cannot do this: it has one
+ * noise floor for the whole frame, so any gain that restores detail also puts white noise in bright areas and
+ * black dots in clipped white. Here the noise floor rises with luma, and a pixel that differs from all four
+ * neighbours by more than REC_DESPIKE_T is pulled back first, so dots are not sharpened.
+ * The frame is packed YUV420 (O_UYY_E_VYY): groups of 3 bytes, chroma then two luma. */
+static void gather_rows(int r0, int r1)
+{
+    enum { W = REC_OUT_WIDTH, OROW = W / 2 * 3 };
+    for (int r = r0; r < r1; r++) {
+        const uint8_t *p = s_scaled + r * OROW;
+        uint8_t *l = s_luma + r * W;
+        uint16_t *st = s_tf + r * W;
+        for (int g = 0; g < W / 2; g++, p += 3) {
+            for (int k = 0; k < 2; k++) {
+                const int x = 2 * g + k, c16 = p[1 + k] << 4;
+                const int d = c16 - st[x];
+                st[x] = (d > REC_TF_THRESH * 16 || d < -REC_TF_THRESH * 16) ? c16 : st[x] + (d >> 2);   /* motion restarts it */
+                l[x] = (st[x] + 8) >> 4;
+            }
+        }
+    }
+}
+
+static void sharpen_rows(int r0, int r1)
+{
+    enum { W = REC_OUT_WIDTH, H = REC_OUT_HEIGHT, OROW = W / 2 * 3 };
+    for (int r = r0; r < r1; r++) {
+        const uint8_t *c = s_luma + r * W;
+        const uint8_t *u = s_luma + (r > 0 ? r - 1 : 0) * W;
+        const uint8_t *d = s_luma + (r < H - 1 ? r + 1 : H - 1) * W;
+        const uint8_t *u2 = s_luma + (r > 1 ? r - 2 : 0) * W;
+        const uint8_t *d2 = s_luma + (r < H - 2 ? r + 2 : H - 1) * W;
+        uint8_t *o = s_scaled + r * OROW;
+        for (int x = 0; x < W; x++) {
+            const int xl = x > 0 ? x - 1 : 0, xr = x < W - 1 ? x + 1 : W - 1;
+            const int xl2 = x > 1 ? x - 2 : 0, xr2 = x < W - 2 ? x + 2 : W - 1;
+            int v = c[x];
+            const int n0 = u[x], n1 = d[x], n2 = c[xl], n3 = c[xr];
+            int nmin = n0 < n1 ? n0 : n1, nmax = n0 < n1 ? n1 : n0;
+            if (n2 < nmin) nmin = n2;
+            if (n2 > nmax) nmax = n2;
+            if (n3 < nmin) nmin = n3;
+            if (n3 > nmax) nmax = n3;
+            if (v > nmax + REC_DESPIKE_T) {
+                v = nmax + REC_DESPIKE_T;
+            } else if (v < nmin - REC_DESPIKE_T) {
+                v = nmin - REC_DESPIKE_T;
+            }
+            const int core = REC_SHARP_CORE + v / REC_SHARP_CORE_DIV;
+            const int lap = 4 * v - n0 - n1 - n2 - n3;
+            const int lap2 = 4 * v - u2[x] - d2[x] - c[xl2] - c[xr2];
+            int add = 0;
+            if (lap > core) add += ((lap - core) * REC_SHARP_A) >> 6;
+            else if (lap < -core) add += ((lap + core) * REC_SHARP_A) >> 6;
+            if (lap2 > core) add += ((lap2 - core) * REC_SHARP_A2) >> 6;
+            else if (lap2 < -core) add += ((lap2 + core) * REC_SHARP_A2) >> 6;
+            v += add;
+            if (v < nmin - REC_SHARP_LIMIT) v = nmin - REC_SHARP_LIMIT;
+            if (v > nmax + REC_SHARP_LIMIT) v = nmax + REC_SHARP_LIMIT;
+            o[3 * (x >> 1) + 1 + (x & 1)] = v < 0 ? 0 : (v > 255 ? 255 : v);
+        }
+    }
+}
+
+/* Both cores: rows 0-239 on the recorder task, 240-479 on rec_helper. Pass 1 temporal-averages the luma into a copy (the
+ * sharpen pass reads neighbour rows across the split), pass 2 sharpens it back in place. */
+static void run_pass(int pass)
+{
+    s_job_pass = pass;
+    xTaskNotifyGive(s_helper);
+    if (pass == 1) {
+        gather_rows(0, REC_OUT_HEIGHT / 2);
+    } else {
+        sharpen_rows(0, REC_OUT_HEIGHT / 2);
+    }
+    xSemaphoreTake(s_helper_done, portMAX_DELAY);
+}
+
+static void helper_task(void *arg)
+{
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (s_job_pass == 1) {
+            gather_rows(REC_OUT_HEIGHT / 2, REC_OUT_HEIGHT);
+        } else {
+            sharpen_rows(REC_OUT_HEIGHT / 2, REC_OUT_HEIGHT);
+        }
+        xSemaphoreGive(s_helper_done);
+    }
+}
+
+static void sharpen_scaled(void)
+{
+    esp_cache_msync(s_scaled, s_scaled_size, ESP_CACHE_MSYNC_FLAG_DIR_M2C);   /* the PPA wrote it */
+    run_pass(1);
+    run_pass(2);
 }
 
 /* Grayscale: sets every chroma byte of the scaled frame to 128, as the Pi's recorder does. The ISP's
@@ -578,6 +694,7 @@ static void recorder_task(void *arg)
             continue;
         }
         if (need_scaled) {
+            sharpen_scaled();
             neutralise_chroma();
         }
         if (snap && !snap_full) {

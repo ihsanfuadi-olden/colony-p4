@@ -17,7 +17,7 @@
 #define REC_SEGMENT_US  10000000
 #define REC_GOP         100     /* one IDR per 10 s segment: with a static scene the 1 s keyframes were most of the bytes */
 #define REC_QP_MIN      25      /* Pi recorder: h264_minimum_qp_value=25 */
-#define REC_QP_MAX      28
+#define REC_QP_MAX      32
 
 typedef struct {
     bool enabled;
