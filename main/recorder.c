@@ -170,51 +170,28 @@ static esp_err_t init_encoder(void)
     return mp4_seg_init(&s_seg, SEG_DATA_CAP, SEG_MAX_SAMPLES, REC_OUT_WIDTH, REC_OUT_HEIGHT, REC_FPS);
 }
 
-static esp_err_t scale_frame(const camera_frame_t *f, const camera_info_t *cam)
-{
-    ppa_srm_oper_config_t op = {
-        .in = {
-            .buffer = f->data,
-            .pic_w = cam->width,
-            .pic_h = cam->height,
-            .block_w = cam->width,
-            .block_h = cam->height,
-            .srm_cm = PPA_SRM_COLOR_MODE_YUV420,
-            .yuv_range = PPA_COLOR_RANGE_LIMIT,     /* YUV->YUV: scaled only, no range change */
-            .yuv_std = PPA_COLOR_CONV_STD_RGB_YUV_BT601,
-        },
-        .out = {
-            .buffer = s_scaled,
-            .buffer_size = s_scaled_size,
-            .pic_w = REC_OUT_WIDTH,
-            .pic_h = REC_OUT_HEIGHT,
-            .srm_cm = PPA_SRM_COLOR_MODE_YUV420,
-            .yuv_range = PPA_COLOR_RANGE_LIMIT,
-            .yuv_std = PPA_COLOR_CONV_STD_RGB_YUV_BT601,
-        },
-        .rotation_angle = PPA_SRM_ROTATION_ANGLE_0,
-        .scale_x = (float)REC_OUT_WIDTH / cam->width,
-        .scale_y = (float)REC_OUT_HEIGHT / cam->height,
-        .mode = PPA_TRANS_MODE_BLOCKING,
-    };
-    return ppa_do_scale_rotate_mirror(s_ppa, &op);
-}
-
 /* Light sharpen of the scaled luma, brightness-aware. The ISP's own sharpener cannot do this: it has one
  * noise floor for the whole frame, so any gain that restores detail also puts white noise in bright areas and
  * black dots in clipped white. Here the noise floor rises with luma, and a pixel that differs from all four
  * neighbours by more than REC_DESPIKE_T is pulled back first, so dots are not sharpened.
  * The frame is packed YUV420 (O_UYY_E_VYY): groups of 3 bytes, chroma then two luma. */
+static const camera_frame_t *s_job_frame;
+
+/* 2x2 box average of the 1280x960 luma (the PPA's bilinear 2x downscale does not average the block, which
+ * aliases straight lines into stair steps and lets grain through), then the temporal average. The camera
+ * frame is packed YUV420 (O_UYY_E_VYY): per row 1920 bytes, groups of 3 = chroma, luma, luma. */
 static void gather_rows(int r0, int r1)
 {
-    enum { W = REC_OUT_WIDTH, OROW = W / 2 * 3 };
+    enum { W = REC_OUT_WIDTH, IROW = W * 2 / 2 * 3 };
     for (int r = r0; r < r1; r++) {
-        const uint8_t *p = s_scaled + r * OROW;
+        const uint8_t *i0 = s_job_frame->data + (2 * r) * IROW, *i1 = i0 + IROW;
         uint8_t *l = s_luma + r * W;
         uint16_t *st = s_tf + r * W;
-        for (int g = 0; g < W / 2; g++, p += 3) {
+        for (int g = 0; g < W / 2; g++) {
+            const int b = 6 * g;
             for (int k = 0; k < 2; k++) {
-                const int x = 2 * g + k, c16 = p[1 + k] << 4;
+                const int x = 2 * g + k, o = b + 3 * k + 1;
+                const int c16 = (i0[o] + i0[o + 1] + i1[o] + i1[o + 1]) << 2;       /* 4 pixels, x16 / 4 */
                 const int d = c16 - st[x];
                 st[x] = (d > REC_TF_THRESH * 16 || d < -REC_TF_THRESH * 16) ? c16 : st[x] + (d >> 2);   /* motion restarts it */
                 l[x] = (st[x] + 8) >> 4;
@@ -291,11 +268,16 @@ static void helper_task(void *arg)
     }
 }
 
-static void sharpen_scaled(void)
+static esp_err_t box_scale_sharpen(const camera_frame_t *f, const camera_info_t *cam)
 {
-    esp_cache_msync(s_scaled, s_scaled_size, ESP_CACHE_MSYNC_FLAG_DIR_M2C);   /* the PPA wrote it */
+    if (cam->width != 2 * REC_OUT_WIDTH || cam->height != 2 * REC_OUT_HEIGHT) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    esp_cache_msync((void *)f->data, cam->width * cam->height * 3 / 2, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
+    s_job_frame = f;
     run_pass(1);
     run_pass(2);
+    return ESP_OK;
 }
 
 /* Grayscale: sets every chroma byte of the scaled frame to 128, as the Pi's recorder does. The ISP's
@@ -686,7 +668,7 @@ static void recorder_task(void *arg)
             serve_snapshot(f.data, cam.width, cam.height, PPA_COLOR_RANGE_LIMIT, snap_seq, snap_quality);
         }
         bool need_scaled = s_enabled || s_was_enabled || (snap && !snap_full);
-        esp_err_t scaled = need_scaled ? scale_frame(&f, &cam) : ESP_FAIL;
+        esp_err_t scaled = need_scaled ? box_scale_sharpen(&f, &cam) : ESP_FAIL;
         camera_put_frame(&f);   /* hand the buffer back before encoding */
 
         if (need_scaled && scaled != ESP_OK) {
@@ -694,7 +676,6 @@ static void recorder_task(void *arg)
             continue;
         }
         if (need_scaled) {
-            sharpen_scaled();
             neutralise_chroma();
         }
         if (snap && !snap_full) {
