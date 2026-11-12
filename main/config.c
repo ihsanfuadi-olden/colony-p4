@@ -8,8 +8,8 @@
 
 #define NVS_NS "dome"
 
-/* 62 ms at base gain (the Pi's exposure 620), matching the tuned ISP defaults in isp_tune.c. */
-#define DEFAULT_EXPOSURE_US 62000
+/* 90 ms at base gain (the Pi's exposure 900), matching the tuned ISP defaults in isp_tune.c. */
+#define DEFAULT_EXPOSURE_US 90000
 #define DEFAULT_GAIN_X16    16
 #define DEFAULT_BAYER       ESP_CAM_SENSOR_BAYER_BGGR
 
