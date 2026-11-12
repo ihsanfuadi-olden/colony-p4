@@ -33,9 +33,9 @@ static const isp_tune_t DEFAULTS = {
     .demosaic = 0.5f,
     .color_matrix = 0.0f,   /* the image is grayscale, so the matrix only adds noise */
     .gamma = 0.8f,
-    .contrast = 218,
-    .brightness = -50,
-    .white_point = 138,
+    .contrast = 206,
+    .brightness = -58,
+    .white_point = 150,
 };
 
 /* Espressif's OV5647 colour matrix (rows sum to 1, so grey stays grey, but it amplifies the
