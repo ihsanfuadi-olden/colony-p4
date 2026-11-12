@@ -32,9 +32,9 @@ static const isp_tune_t DEFAULTS = {
     .sharpen_floor = 6,
     .demosaic = 0.5f,
     .color_matrix = 0.0f,   /* the image is grayscale, so the matrix only adds noise */
-    .gamma = 0.8f,
-    .contrast = 206,
-    .brightness = -58,
+    .gamma = 0.83f,
+    .contrast = 198,
+    .brightness = -54,
     .white_point = 150,
 };
 
