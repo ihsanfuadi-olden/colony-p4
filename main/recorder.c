@@ -117,6 +117,16 @@ static uint32_t s_snap_len;
  * starts, so a late answer to a timed-out request is never handed to a newer one. */
 static uint32_t s_snap_req_seq;
 static uint32_t s_snap_done_seq;
+/* MJPEG stream: the recorder task encodes each 640x480 frame while a client is connected, into its own
+ * buffer (the snapshot buffer is read by the HTTP task after the hand-off), then publishes a copy. A
+ * reader holds the lock only for a memcpy, so a slow client cannot stall the recorder. */
+static uint8_t *s_stream_out;           /* encoder output (hardware-aligned) */
+static size_t s_stream_out_size;
+static uint8_t *s_stream_buf;           /* newest published JPEG */
+static uint32_t s_stream_len;
+static uint32_t s_stream_seq;
+static SemaphoreHandle_t s_stream_lock;
+static int s_stream_clients;
 static bool s_wdt_on;
 static int64_t s_handoff_stuck_since;   /* first of an unbroken run of hand-off drops, 0 = none */
 static bool s_queue_stuck;
@@ -170,6 +180,10 @@ static esp_err_t init_encoder(void)
     s_snap_rgb_size = cam.width * cam.height * 2;
     s_snap_rgb = heap_caps_aligned_calloc(CACHE_ALIGN, 1, s_snap_rgb_size, MALLOC_CAP_SPIRAM);
     ESP_RETURN_ON_FALSE(s_snap_rgb, ESP_ERR_NO_MEM, TAG, "snapshot buffer");
+
+    s_stream_out = jpeg_alloc_encoder_mem(REC_STREAM_JPEG_CAP, &mem_cfg, &s_stream_out_size);
+    s_stream_buf = heap_caps_malloc(REC_STREAM_JPEG_CAP, MALLOC_CAP_SPIRAM);
+    ESP_RETURN_ON_FALSE(s_stream_out && s_stream_buf, ESP_ERR_NO_MEM, TAG, "stream buffers");
 
     return mp4_seg_init(&s_seg, SEG_DATA_CAP, SEG_MAX_SAMPLES, REC_OUT_WIDTH, REC_OUT_HEIGHT, REC_FPS);
 }
@@ -333,8 +347,8 @@ static void neutralise_chroma(void)
 }
 
 /* YUV420 -> RGB565 on the PPA, then hardware JPEG (IDF 5.5.5's JPEG encoder has no YUV420 input). */
-static void serve_snapshot(const uint8_t *yuv, uint32_t w, uint32_t h, ppa_color_range_t range,
-                           uint32_t seq, int quality)
+static esp_err_t yuv_to_jpeg(const uint8_t *yuv, uint32_t w, uint32_t h, ppa_color_range_t range,
+                             int quality, uint8_t *out, size_t out_size, uint32_t *out_len)
 {
     ppa_srm_oper_config_t op = {
         .in = {
@@ -359,20 +373,43 @@ static void serve_snapshot(const uint8_t *yuv, uint32_t w, uint32_t h, ppa_color
         .scale_y = 1.0f,
         .mode = PPA_TRANS_MODE_BLOCKING,
     };
-    s_snap_result = ppa_do_scale_rotate_mirror(s_ppa, &op);
-    if (s_snap_result == ESP_OK) {
-        jpeg_encode_cfg_t enc = {
-            .width = w,
-            .height = h,
-            .src_type = JPEG_ENCODE_IN_FORMAT_RGB565,
-            .sub_sample = JPEG_DOWN_SAMPLING_YUV422,
-            .image_quality = quality,
-        };
-        s_snap_result = jpeg_encoder_process(s_jpeg, &enc, s_snap_rgb, w * h * 2,
-                                             s_jpeg_out, s_jpeg_out_size, &s_snap_len);
+    esp_err_t err = ppa_do_scale_rotate_mirror(s_ppa, &op);
+    if (err != ESP_OK) {
+        return err;
     }
+    jpeg_encode_cfg_t enc = {
+        .width = w,
+        .height = h,
+        .src_type = JPEG_ENCODE_IN_FORMAT_RGB565,
+        .sub_sample = JPEG_DOWN_SAMPLING_YUV422,
+        .image_quality = quality,
+    };
+    return jpeg_encoder_process(s_jpeg, &enc, s_snap_rgb, w * h * 2, out, out_size, out_len);
+}
+
+static void serve_snapshot(const uint8_t *yuv, uint32_t w, uint32_t h, ppa_color_range_t range,
+                           uint32_t seq, int quality)
+{
+    s_snap_result = yuv_to_jpeg(yuv, w, h, range, quality, s_jpeg_out, s_jpeg_out_size, &s_snap_len);
     __atomic_store_n(&s_snap_done_seq, seq, __ATOMIC_RELEASE);
     xSemaphoreGive(s_snap_done);
+}
+
+/* JPEG of the scaled frame for the stream clients. A failure drops that frame only. */
+static void publish_stream_frame(void)
+{
+    uint32_t len = 0;
+    esp_err_t err = yuv_to_jpeg(s_scaled, REC_OUT_WIDTH, REC_OUT_HEIGHT, PPA_COLOR_RANGE_LIMIT,
+                                REC_STREAM_QUALITY, s_stream_out, s_stream_out_size, &len);
+    if (err != ESP_OK || len == 0 || len > REC_STREAM_JPEG_CAP) {
+        ESP_LOGW(TAG, "stream frame dropped: %s, %" PRIu32 " bytes", esp_err_to_name(err), len);
+        return;
+    }
+    xSemaphoreTake(s_stream_lock, portMAX_DELAY);
+    memcpy(s_stream_buf, s_stream_out, len);
+    s_stream_len = len;
+    s_stream_seq++;
+    xSemaphoreGive(s_stream_lock);
 }
 
 /* keep_short: false when closing because recording stops; partial segments are then dropped
@@ -705,7 +742,8 @@ static void recorder_task(void *arg)
         if (snap && snap_full) {
             serve_snapshot(f.data, cam.width, cam.height, PPA_COLOR_RANGE_LIMIT, snap_seq, snap_quality);
         }
-        bool need_scaled = s_enabled || s_was_enabled || (snap && !snap_full);
+        bool stream = __atomic_load_n(&s_stream_clients, __ATOMIC_RELAXED) > 0;
+        bool need_scaled = s_enabled || s_was_enabled || (snap && !snap_full) || stream;
         esp_err_t scaled = need_scaled ? box_scale_sharpen(&f, &cam) : ESP_FAIL;
         camera_put_frame(&f);   /* hand the buffer back before encoding */
 
@@ -721,6 +759,9 @@ static void recorder_task(void *arg)
         }
         if (need_scaled) {
             encode_frame(t_us, t_us - late_us);
+        }
+        if (stream) {       /* after the H.264 encode, so recording is never delayed by it */
+            publish_stream_frame();
         }
     }
 }
@@ -770,7 +811,8 @@ esp_err_t recorder_start(void)
     s_stats_lock = xSemaphoreCreateMutex();
     s_snap_lock = xSemaphoreCreateMutex();
     s_snap_done = xSemaphoreCreateBinary();
-    ESP_RETURN_ON_FALSE(s_stats_lock && s_snap_lock && s_snap_done, ESP_ERR_NO_MEM, TAG, "sync objects");
+    s_stream_lock = xSemaphoreCreateMutex();
+    ESP_RETURN_ON_FALSE(s_stats_lock && s_snap_lock && s_snap_done && s_stream_lock, ESP_ERR_NO_MEM, TAG, "sync objects");
     ESP_RETURN_ON_ERROR(init_encoder(), TAG, "encoder init");
 
     BaseType_t ok = xTaskCreatePinnedToCore(recorder_task, "recorder", TASK_STACK, NULL, TASK_PRIO, NULL, 1);
@@ -842,4 +884,39 @@ esp_err_t recorder_snapshot(bool full, int quality, recorder_jpeg_cb_t cb, void 
     }
     xSemaphoreGive(s_snap_lock);
     return ret;
+}
+
+esp_err_t recorder_stream_acquire(uint32_t *seq)
+{
+    ESP_RETURN_ON_FALSE(s_stream_lock && s_started, ESP_ERR_INVALID_STATE, TAG, "not started");
+    xSemaphoreTake(s_stream_lock, portMAX_DELAY);
+    *seq = s_stream_seq;    /* the frame in the buffer may be old: wait for a newer one */
+    xSemaphoreGive(s_stream_lock);
+    __atomic_add_fetch(&s_stream_clients, 1, __ATOMIC_RELAXED);
+    return ESP_OK;
+}
+
+void recorder_stream_release(void)
+{
+    __atomic_sub_fetch(&s_stream_clients, 1, __ATOMIC_RELAXED);
+}
+
+size_t recorder_stream_next(uint8_t *buf, size_t cap, uint32_t *seq, uint32_t timeout_ms)
+{
+    int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
+    do {
+        xSemaphoreTake(s_stream_lock, portMAX_DELAY);
+        size_t len = 0;
+        if (s_stream_seq != *seq && s_stream_len <= cap) {
+            len = s_stream_len;
+            memcpy(buf, s_stream_buf, len);
+            *seq = s_stream_seq;
+        }
+        xSemaphoreGive(s_stream_lock);
+        if (len) {
+            return len;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    } while (esp_timer_get_time() < deadline);
+    return 0;
 }

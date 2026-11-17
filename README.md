@@ -83,6 +83,7 @@ strictly: a bad or truncated value gets 400 and nothing is applied. The diagnost
 |---|---|
 | `GET /api/status` | Health, time, camera, recorder counters, queue, SD; `uid` is the one in file names, `uid_pending` a change waiting for a restart |
 | `GET /snapshot.jpg?q=80&full=1` | Live JPEG: recorded 640x480 frame, or `full=1` for 1280x960 |
+| `GET :8081/stream.mjpg[?token=]` | MJPEG, 10 fps 640x480 greyscale, max 2 clients, own server so port 80 is never blocked. Token via `X-Dome-Token` or `?token=`. Encodes only while a client is connected |
 | `GET /api/camera?exposure_us=&gain=&bayer=` | Read or set (persisted) camera settings |
 | `GET /api/record?enable=0\|1` | Stop or start recording (not persisted, like the Pi service) |
 | `GET /api/time?epoch_ms=&tz=&ntp=` | Read or set clock, POSIX timezone, NTP server |

@@ -23,6 +23,8 @@ CONFIG_CACHE_L2_CACHE_LINE_128B=y
 
 CONFIG_FREERTOS_HZ=1000
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+# Two httpd servers (API on 80, MJPEG stream on 8081): 10 + 3 + 2 sockets plus listeners
+CONFIG_LWIP_MAX_SOCKETS=16
 # Run code from PSRAM so other tasks keep running while flash is written (OTA, NVS)
 CONFIG_SPIRAM_XIP_FROM_PSRAM=y
 

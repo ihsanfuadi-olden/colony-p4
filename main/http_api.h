@@ -10,6 +10,8 @@
  *
  *   GET    /api/status                    everything: health, time, camera, recorder, queue, SD
  *   GET    /snapshot.jpg[?q=80&full=1]    recorded 640x480 frame, or full 1280x960 sensor frame
+ *   GET    :8081/stream.mjpg[?token=]     MJPEG, 10 fps 640x480 greyscale, max 2 clients (own server, so it
+ *                                         never blocks this one); token via X-Dome-Token or ?token=
  *   GET    /api/camera[?exposure_us=&gain=&bayer=]   read / set (persisted) camera settings
  *   GET    /api/record[?enable=0|1]       stop / start recording (not persisted, like the Pi service)
  *   GET    /api/time[?epoch_ms=&tz=&ntp=] read / set clock, timezone, NTP server

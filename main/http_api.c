@@ -1000,6 +1000,112 @@ static esp_err_t on_open(httpd_handle_t hd, int fd)
     return ESP_OK;
 }
 
+/* ---- MJPEG stream: GET /stream.mjpg on its own server (port 8081) ----
+ * Its own httpd so a long-lived stream never blocks the port-80 API (segment pulls, OTA). The httpd task
+ * serves one request at a time, so each client is handed to a task of its own (async handler). */
+#define STREAM_PORT 8081
+#define STREAM_MAX_CLIENTS 2
+#define STREAM_IDLE_MS 5000     /* no new frame for this long: end the stream, the client reconnects */
+
+static int s_stream_clients;
+
+/* Header or ?token= : players such as VLC and browsers cannot set X-Dome-Token. */
+static bool stream_token_ok(httpd_req_t *req)
+{
+    if (!s_token[0]) {
+        return true;
+    }
+    char got[sizeof(s_token)] = "";
+    if (httpd_req_get_hdr_value_str(req, "X-Dome-Token", got, sizeof(got)) == ESP_OK && token_matches(got)) {
+        return true;
+    }
+    got[0] = 0;
+    return query_key(req, "token", got, sizeof(got)) == 1 && token_matches(got);
+}
+
+static void stream_task(void *arg)
+{
+    httpd_req_t *req = arg;
+    uint8_t *buf = heap_caps_malloc(REC_STREAM_JPEG_CAP, MALLOC_CAP_SPIRAM);
+    uint32_t seq = 0;
+    if (buf && recorder_stream_acquire(&seq) == ESP_OK) {
+        httpd_resp_set_type(req, "multipart/x-mixed-replace;boundary=frame");
+        httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+        ESP_LOGI(TAG, "stream client connected");
+        while (true) {
+            size_t len = recorder_stream_next(buf, REC_STREAM_JPEG_CAP, &seq, STREAM_IDLE_MS);
+            if (!len) {
+                break;
+            }
+            char head[96];
+            int n = snprintf(head, sizeof(head), "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n",
+                             (unsigned)len);
+            if (httpd_resp_send_chunk(req, head, n) != ESP_OK ||
+                httpd_resp_send_chunk(req, (const char *)buf, len) != ESP_OK ||
+                httpd_resp_send_chunk(req, "\r\n", 2) != ESP_OK) {
+                break;      /* client gone or too slow (send timeout) */
+            }
+        }
+        recorder_stream_release();
+        ESP_LOGI(TAG, "stream client left");
+    } else {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "stream unavailable");
+    }
+    free(buf);
+    httpd_req_async_handler_complete(req);
+    __atomic_sub_fetch(&s_stream_clients, 1, __ATOMIC_RELAXED);
+    vTaskDelete(NULL);
+}
+
+static esp_err_t stream_handler(httpd_req_t *req)
+{
+    if (from_web_page(req)) {
+        ESP_LOGW(TAG, "rejected %s: request from a web page", req->uri);
+        return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "not from web pages");
+    }
+    if (!stream_token_ok(req)) {
+        ESP_LOGW(TAG, "rejected stream: missing or wrong token");
+        httpd_resp_set_status(req, "401 Unauthorized");
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, "{\"error\":\"token required\"}");
+    }
+    if (__atomic_add_fetch(&s_stream_clients, 1, __ATOMIC_RELAXED) > STREAM_MAX_CLIENTS) {
+        __atomic_sub_fetch(&s_stream_clients, 1, __ATOMIC_RELAXED);
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        return httpd_resp_sendstr(req, "too many stream clients");
+    }
+    httpd_req_t *copy = NULL;
+    if (httpd_req_async_handler_begin(req, &copy) != ESP_OK ||
+        xTaskCreatePinnedToCore(stream_task, "mjpeg", 6144, copy, 4, NULL, 0) != pdPASS) {
+        if (copy) {
+            httpd_req_async_handler_complete(copy);
+        }
+        __atomic_sub_fetch(&s_stream_clients, 1, __ATOMIC_RELAXED);
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "stream unavailable");
+    }
+    return ESP_OK;
+}
+
+static esp_err_t stream_start(void)
+{
+    httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+    cfg.server_port = STREAM_PORT;
+    cfg.ctrl_port = ESP_HTTPD_DEF_CTRL_PORT + 1;
+    cfg.stack_size = 6144;
+    cfg.max_uri_handlers = 2;
+    cfg.max_open_sockets = STREAM_MAX_CLIENTS + 1;     /* one spare to answer a third client with 503 */
+    cfg.lru_purge_enable = false;
+    cfg.send_wait_timeout = 3;      /* a stalled client ends its stream instead of holding a socket */
+    cfg.core_id = 0;
+    cfg.open_fn = on_open;
+    httpd_handle_t server = NULL;
+    ESP_RETURN_ON_ERROR(httpd_start(&server, &cfg), TAG, "stream httpd_start");
+    httpd_uri_t u = {.uri = "/stream.mjpg", .method = HTTP_GET, .handler = stream_handler};
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &u), TAG, "register %s", u.uri);
+    ESP_LOGI(TAG, "MJPEG stream on port %d /stream.mjpg", STREAM_PORT);
+    return ESP_OK;
+}
+
 esp_err_t http_api_start(void)
 {
     temperature_sensor_config_t ts_cfg = TEMPERATURE_SENSOR_CONFIG_DEFAULT(-10, 80);
@@ -1065,5 +1171,8 @@ esp_err_t http_api_start(void)
         ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &u), TAG, "register %s", u.uri);
     }
     ESP_LOGI(TAG, "HTTP API listening on port %d", cfg.server_port);
+    if (stream_start() != ESP_OK) {     /* the API matters more than the live view */
+        ESP_LOGE(TAG, "MJPEG stream not started");
+    }
     return ESP_OK;
 }
