@@ -332,6 +332,20 @@ static esp_err_t status_handler(httpd_req_t *req)
     cJSON_AddNumberToObject(r, "encoded", (double)rs.encoded);
     cJSON_AddNumberToObject(r, "frame_gaps", rs.frame_gaps);
     cJSON_AddNumberToObject(r, "max_interval_ms", rs.max_interval_ms);
+    cJSON_AddNumberToObject(r, "simd_rows", rs.simd_rows);
+    cJSON_AddNumberToObject(r, "simd_bad", rs.simd_bad);
+    cJSON_AddNumberToObject(r, "own_gather_us", rs.own_gather_us);
+    cJSON_AddNumberToObject(r, "own_sharpen_us", rs.own_sharpen_us);
+    cJSON_AddNumberToObject(r, "gather_us", rs.gather_us);
+    cJSON_AddNumberToObject(r, "gather_max_us", rs.gather_max_us);
+    cJSON_AddNumberToObject(r, "sharpen_us", rs.sharpen_us);
+    cJSON_AddNumberToObject(r, "sharpen_max_us", rs.sharpen_max_us);
+    cJSON_AddNumberToObject(r, "scale_us", rs.scale_us);
+    cJSON_AddNumberToObject(r, "scale_max_us", rs.scale_max_us);
+    cJSON_AddNumberToObject(r, "encode_us", rs.encode_us);
+    cJSON_AddNumberToObject(r, "encode_max_us", rs.encode_max_us);
+    cJSON_AddNumberToObject(r, "stream_us", rs.stream_us);
+    cJSON_AddNumberToObject(r, "stream_max_us", rs.stream_max_us);
     cJSON_AddNumberToObject(r, "camera_timeouts", rs.camera_timeouts);
     cJSON_AddNumberToObject(r, "segments", rs.segments);
     cJSON_AddNumberToObject(r, "segment_errors", rs.segment_errors);
@@ -1000,6 +1014,12 @@ static esp_err_t on_open(httpd_handle_t hd, int fd)
     return ESP_OK;
 }
 
+/* The MJPEG stream (port 8081); P4DOME_STREAM=0 compiles it out. It costs the recorder about 15 ms per streamed frame
+ * (REC_STREAM_EVERY in recorder.h), so check fps and the 10 s file spacing under motion after changing it. */
+#ifndef P4DOME_STREAM
+#define P4DOME_STREAM 1
+#endif
+#if P4DOME_STREAM
 /* ---- MJPEG stream: GET /stream.mjpg on its own server (port 8081) ----
  * Its own httpd so a long-lived stream never blocks the port-80 API (segment pulls, OTA). The httpd task
  * serves one request at a time, so each client is handed to a task of its own (async handler). */
@@ -1105,6 +1125,7 @@ static esp_err_t stream_start(void)
     ESP_LOGI(TAG, "MJPEG stream on port %d /stream.mjpg", STREAM_PORT);
     return ESP_OK;
 }
+#endif
 
 esp_err_t http_api_start(void)
 {
@@ -1171,8 +1192,10 @@ esp_err_t http_api_start(void)
         ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &u), TAG, "register %s", u.uri);
     }
     ESP_LOGI(TAG, "HTTP API listening on port %d", cfg.server_port);
+#if P4DOME_STREAM
     if (stream_start() != ESP_OK) {     /* the API matters more than the live view */
         ESP_LOGE(TAG, "MJPEG stream not started");
     }
+#endif
     return ESP_OK;
 }

@@ -18,7 +18,8 @@
 #define REC_GOP         100     /* one IDR per 10 s segment: with a static scene the 1 s keyframes were most of the bytes */
 #define REC_QP_MIN      24      /* the Pi uses 25; lower keeps moving areas from blocking, at a cost in size */
 #define REC_QP_MAX      30
-#define REC_STREAM_QUALITY   80         /* JPEG quality of the MJPEG stream */
+#define REC_STREAM_QUALITY   70         /* JPEG quality of the MJPEG stream */
+#define REC_STREAM_EVERY     2          /* a JPEG every Nth frame: at 10 fps the stream's PPA + JPEG (15 ms) pushed the loop past 100 ms */
 #define REC_STREAM_JPEG_CAP  (128 * 1024)   /* largest stream frame; bigger ones are dropped */
 
 typedef struct {
@@ -27,6 +28,11 @@ typedef struct {
     uint64_t encoded;           /* frames encoded while recording */
     uint32_t frame_gaps;        /* intervals longer than 1.5 frame periods */
     uint32_t max_interval_ms;
+    uint32_t scale_us, encode_us, stream_us;        /* per-frame stage time, moving average */
+    uint32_t gather_us, sharpen_us, gather_max_us, sharpen_max_us;   /* the two passes of scale */
+    uint32_t simd_rows, simd_bad;               /* REC_SIMD_VERIFY: rows compared with the scalar sharpen, rows that differ */
+    uint32_t own_gather_us, own_sharpen_us;     /* the recorder task's own half of each pass (the other half runs on rec_helper) */
+    uint32_t scale_max_us, encode_max_us, stream_max_us;
     uint32_t camera_timeouts;
     float fps;                  /* over the last ~10 s */
     uint32_t segments;
@@ -61,7 +67,7 @@ void recorder_get_stats(recorder_stats_t *out);
 /* JPEG of the next frame: full = 1280x960 sensor frame, otherwise the 640x480 recorded frame. */
 esp_err_t recorder_snapshot(bool full, int quality, recorder_jpeg_cb_t cb, void *ctx);
 
-/* MJPEG stream of the 640x480 recorded frames (10 fps, greyscale like the recording). The recorder encodes
+/* MJPEG stream of the 640x480 recorded frames (10 / REC_STREAM_EVERY fps, greyscale like the recording). The recorder encodes
  * JPEGs only while at least one client holds the stream, so an idle stream costs nothing.
  * acquire: *seq is set so recorder_stream_next only returns frames captured after the call.
  * next: copies the next newer JPEG (at most REC_STREAM_JPEG_CAP bytes) into buf; 0 on timeout. */
