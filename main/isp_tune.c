@@ -27,7 +27,7 @@ static const char *TAG = "isp_tune";
 /* The look ipa/ov5647_dome.json produced before these moved here. One difference remains: the
  * IPA used no colour matrix while the mean luma was below 28, which needs its statistics. */
 static const isp_tune_t DEFAULTS = {
-    .denoise = 2,
+    .denoise = 3,           /* 2 at 62 ms; a bit more for the gain of a 20 ms exposure */
     .sharpen = 0.5f,        /* higher gains put black dots in clipped white areas and white noise in bright ones, for no detail gain */
     .sharpen_floor = 6,
     .demosaic = 0.5f,

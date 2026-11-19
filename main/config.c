@@ -8,9 +8,10 @@
 
 #define NVS_NS "dome"
 
-/* 90 ms at base gain (the Pi's exposure 900), matching the tuned ISP defaults in isp_tune.c. */
-#define DEFAULT_EXPOSURE_US 90000
-#define DEFAULT_GAIN_X16    16
+/* 20 ms at 2.125x sensor gain (34/16): a short exposure keeps moving objects sharp (62 ms smeared them); the gain
+ * and the ISP denoise level 3 in isp_tune.c take the noise this adds. Was 90 ms at base gain (the Pi's exposure 900). */
+#define DEFAULT_EXPOSURE_US 20000
+#define DEFAULT_GAIN_X16    34
 #define DEFAULT_BAYER       ESP_CAM_SENSOR_BAYER_BGGR
 
 static const char *TAG = "config";
