@@ -9,6 +9,7 @@
 #include "esp_attr.h"
 #include "esp_cache.h"
 #include "esp_check.h"
+#include "esp_cpu.h"
 #include "esp_h264_alloc.h"
 #include "esp_h264_enc_single_hw.h"
 #include "esp_heap_caps.h"
@@ -19,6 +20,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "isp_tune.h"
 #include "mp4_mux.h"
 #include "ov5647_mode.h"
 #include "segq.h"
@@ -30,9 +32,15 @@
 #define REC_SHARP_CORE      5           /* Laplacian below core is noise and is left alone; core grows with luma: */
 #define REC_SHARP_CORE_DIV  9           /*   core = REC_SHARP_CORE + luma / REC_SHARP_CORE_DIV (bright areas are noisier) */
 #define REC_SHARP_LIMIT     12          /* sharpening may overshoot the 4-neighbour range by at most this (no halos) */
-#define REC_TF_THRESH       7           /* temporal filter: a luma change below this is noise and is averaged (x1/4 per frame) */
+#define REC_TF_SHARE        16          /* temporal filter: share of a change taken per frame on a still pixel, x64 (16 = 1/4).
+                                         * 6 with a threshold of 10 removed the bedding grain but left trails behind moving mice */
+#define REC_TF_PIX          32          /* weight x64 of a pixel's own change against the threshold (32: grain up to 2x the
+                                         * threshold is averaged unless its neighbours changed too) */
+#define REC_TF_THRESH       7           /* temporal filter: a luma change below this is noise and is averaged */
 #define REC_MOT_FRAMES      4           /* a pixel that moved is treated as un-denoised for this many frames */
-#define REC_MOT_CORE        8           /* extra sharpen noise floor on those pixels (their grain is not averaged yet) */
+#define REC_MOT_CORE        40          /* extra sharpen noise floor on those pixels: their grain is not averaged yet and the
+                                         * 70 ms exposure blurs them anyway, so only their outline is sharpened (8 left the fur
+                                         * of moving mice grainy) */
 #define REC_DESPIKE_T       6           /* an isolated pixel may differ from its 4 neighbours by at most this */
 #define REC_BITRATE         4000000     /* high enough that the QP bounds, not the bitrate, decide quality */
 /* segq's MIN_FREE_PSRAM_BLOCK is sized for two of these. Above about 2.4 Mbps a segment closes early
@@ -75,6 +83,7 @@ static RTC_NOINIT_ATTR uint32_t s_fault_reboots;
 
 static esp_h264_enc_handle_t s_enc;
 static esp_h264_enc_param_handle_t s_enc_param;
+
 static ppa_client_handle_t s_ppa;
 static uint8_t *s_scaled;
 static TaskHandle_t s_helper;
@@ -85,6 +94,12 @@ static uint8_t *s_mot;                 /* frames left in which this pixel's temp
 static uint8_t s_rowmot[REC_OUT_HEIGHT];   /* row has a non-zero s_mot flag: lets the sharpen pass skip the motion lookups on quiet rows */
 static uint16_t *s_tf;                 /* recursive temporal average of the luma, 1/16 levels */
 static uint8_t *s_luma;                /* luma plane copy for the sharpen pass (640x480) */
+static const uint8_t *s_sharp_map;     /* sharpening strength per pixel for this frame (isp_tune_sharp_map), or NULL */
+static const uint8_t *s_noise_map;     /* noise level per pixel for this frame (isp_tune_noise_map), or NULL */
+static uint8_t s_sharp_unity[REC_OUT_WIDTH] __attribute__((aligned(16)));   /* 64 = 1.0: the row used without a map */
+/* Live tuning (recorder_set_tune, not stored): temporal average share per frame x64 at noise 1.0, its threshold, and the
+ * stream's JPEG quality. */
+static volatile int s_tf_share = REC_TF_SHARE, s_tf_thresh = REC_TF_THRESH, s_tf_pix = REC_TF_PIX, s_stream_q = REC_STREAM_QUALITY;
 static uint32_t s_scaled_size;
 static uint8_t *s_h264_out;
 static uint32_t s_h264_out_size;
@@ -161,6 +176,7 @@ static esp_err_t init_encoder(void)
                                        &s_scaled_size, MALLOC_CAP_SPIRAM);
     s_h264_out = esp_h264_aligned_calloc(CACHE_ALIGN, 1, H264_OUT_CAP, &s_h264_out_size, MALLOC_CAP_SPIRAM);
     s_luma = heap_caps_aligned_calloc(CACHE_ALIGN, 1, REC_OUT_WIDTH * REC_OUT_HEIGHT, MALLOC_CAP_SPIRAM);
+    memset(s_sharp_unity, 64, sizeof(s_sharp_unity));
     s_helper_done = xSemaphoreCreateBinary();
     ESP_RETURN_ON_FALSE(s_helper_done && xTaskCreatePinnedToCore(helper_task, "rec_helper", 4096, NULL, 5, &s_helper, 0) == pdPASS,
                         ESP_ERR_NO_MEM, TAG, "helper task");
@@ -199,35 +215,56 @@ static const camera_frame_t *s_job_frame;
 /* 2x2 box average of the 1280x960 luma (the PPA's bilinear 2x downscale does not average the block, which
  * aliases straight lines into stair steps and lets grain through), then the temporal average. The camera
  * frame is packed YUV420 (O_UYY_E_VYY): per row 1920 bytes, groups of 3 = chroma, luma, luma. */
+static int16_t s_drow[2][REC_OUT_WIDTH + 6] __attribute__((aligned(16)));   /* per core: a row's change, padded by 2|4 */
+
 static void gather_rows(int r0, int r1)
 {
     enum { W = REC_OUT_WIDTH, IROW = W * 2 / 2 * 3 };
+    int16_t *dd = s_drow[esp_cpu_get_core_id()] + 2;
     for (int r = r0; r < r1; r++) {
         const uint8_t *i0 = s_job_frame->data + (2 * r) * IROW, *i1 = i0 + IROW;
         uint8_t *l = s_luma + r * W;
         uint16_t *st = s_tf + r * W;
+        const uint8_t *nz = s_noise_map ? s_noise_map + r * W : s_sharp_unity;   /* noise level, 64 = 1.0 */
+        const int tf_thresh = s_tf_thresh, tf_share64 = s_tf_share * 64, tf_pix = s_tf_pix;
         uint8_t any = 0;
         for (int g = 0; g < W / 2; g++) {
             const int b = 6 * g;
             for (int k = 0; k < 2; k++) {
                 const int x = 2 * g + k, o = b + 3 * k + 1;
-                const int c16 = (i0[o] + i0[o + 1] + i1[o] + i1[o + 1]) << 2;       /* 4 pixels, x16 / 4 */
-                const int d = c16 - st[x], ad = d < 0 ? -d : d;
-                uint8_t *m = s_mot + r * W + x;
-                /* The average follows a change by 1/4 per frame; the share grows smoothly to 1 (a restart)
-                 * between REC_TF_THRESH and twice that, so there is no step for faint motion to flip across,
-                 * which showed as patches. */
-                const int t16 = REC_TF_THRESH * 16;
-                const int a16 = ad <= t16 ? 4 : (ad >= 2 * t16 ? 16 : 4 + (ad - t16) * 12 / t16);
-                st[x] += (d * a16) >> 4;
-                if (ad > t16) {
-                    *m = REC_MOT_FRAMES;
-                } else if (*m) {
-                    (*m)--;
-                }
-                any |= *m;
-                l[x] = (st[x] + 8) >> 4;
+                dd[x] = (int16_t)(((i0[o] + i0[o + 1] + i1[o] + i1[o + 1]) << 2) - st[x]);   /* 4 pixels, x16 / 4 */
             }
+        }
+        dd[-2] = dd[-1] = dd[0];
+        dd[W] = dd[W + 1] = dd[W + 2] = dd[W + 3] = dd[W - 1];
+        /* Motion is judged on the change summed over 5 pixels (x-2..x+2) as well as the pixel's own: grain changes at
+         * random from pixel to pixel and cancels in the sum, while something moving changes its neighbours the same
+         * way. So a white mouse over white bedding is seen as motion (judged per pixel at a threshold above the
+         * grain, it was averaged into a trail) while grain up to 64/tf_pix times the threshold is still averaged. */
+        int sum = dd[-2] + dd[-1] + dd[0] + dd[1] + dd[2];
+        for (int x = 0; x < W; x++) {
+            const int d = dd[x], ad = d < 0 ? -d : d, as = sum < 0 ? -sum : sum;
+            const int ea = (as * 26) >> 6, ep = (ad * tf_pix) >> 6;          /* 2 x the mean over 5; the pixel's own */
+            const int e = ea > ep ? ea : ep;
+            sum += dd[x + 3] - dd[x - 2];
+            uint8_t *m = s_mot + r * W + x;
+            /* The average follows a change by REC_TF_SHARE/64 per frame; the share grows smoothly to 1 (a restart)
+             * between REC_TF_THRESH and twice that, so there is no step for faint motion to flip across,
+             * which showed as patches. */
+            /* Where LSC lifted the image its noise is lifted as much: the threshold follows it, and a
+             * still pixel averages over proportionally more frames (REC_TF_SHARE/64 per frame at gain 1, half that at 2,
+             * a third at 3), which keeps the remaining grain near that of an uncorrected pixel. */
+            const int t16 = (tf_thresh * 16 * nz[x]) >> 6;
+            const int b64 = tf_share64 / nz[x];
+            const int a64 = e <= t16 ? b64 : (e >= 2 * t16 ? 64 : b64 + (e - t16) * (64 - b64) / t16);
+            st[x] += (d * a64) >> 6;
+            if (e > t16) {
+                *m = REC_MOT_FRAMES;
+            } else if (*m) {
+                (*m)--;
+            }
+            any |= *m;
+            l[x] = (st[x] + 8) >> 4;
         }
         s_rowmot[r] = any;
     }
@@ -239,7 +276,7 @@ static void gather_rows(int r0, int r1)
 static inline __attribute__((always_inline)) void sharpen_px(int x, int xl, int xr,
         int cl2, int cl, int cc, int cr, int cr2, int ml2, int ml, int mc, int mr, int mr2, bool mrow,
         const uint8_t *u, const uint8_t *d, const uint8_t *u2, const uint8_t *d2,
-        const uint8_t *mu, const uint8_t *md, const uint8_t *mu2, const uint8_t *md2, uint8_t *o)
+        const uint8_t *mu, const uint8_t *md, const uint8_t *mu2, const uint8_t *md2, const uint8_t *g, uint8_t *o)
 {
     int v = cc;
     const int n0 = u[x], n1 = d[x], n2 = cl, n3 = cr;
@@ -281,6 +318,7 @@ static inline __attribute__((always_inline)) void sharpen_px(int x, int xl, int 
     else if (lap < -core) add += ((lap + core) * REC_SHARP_A) >> 6;
     if (lap2 > core) add += ((lap2 - core) * REC_SHARP_A2) >> 6;
     else if (lap2 < -core) add += ((lap2 + core) * REC_SHARP_A2) >> 6;
+    add = (add * g[x]) >> 6;            /* strength map (isp_tune_sharp_map), 64 = 1.0 */
     v += add;
     if (v < nmin - REC_SHARP_LIMIT) v = nmin - REC_SHARP_LIMIT;
     if (v > nmax + REC_SHARP_LIMIT) v = nmax + REC_SHARP_LIMIT;
@@ -300,17 +338,18 @@ static void __attribute__((unused)) sharpen_rows_scalar(int r0, int r1, uint8_t 
         const uint8_t *mu = s_mot + ru * W, *md = s_mot + rd * W;
         const uint8_t *mu2 = s_mot + ru2 * W, *md2 = s_mot + rd2 * W;
         uint8_t *o = (dst0 ? dst0 : s_scaled + r * OROW);
+        const uint8_t *g = s_sharp_map ? s_sharp_map + r * W : s_sharp_unity;
         const bool mrow = s_rowmot[r] | s_rowmot[ru] | s_rowmot[rd] | s_rowmot[ru2] | s_rowmot[rd2];
 #define EDGE(X, XL, XR, XL2, XR2) \
         sharpen_px(X, XL, XR, c[XL2], c[XL], c[X], c[XR], c[XR2], m0[XL2], m0[XL], m0[X], m0[XR], m0[XR2], \
-                   mrow, u, d, u2, d2, mu, md, mu2, md2, o)
+                   mrow, u, d, u2, d2, mu, md, mu2, md2, g, o)
         EDGE(0, 0, 1, 0, 2);
         EDGE(1, 0, 2, 0, 3);
         int cl2 = c[0], cl = c[1], cc = c[2], cr = c[3];
         int ml2 = m0[0], ml = m0[1], mc = m0[2], mr = m0[3];
         for (int x = 2; x < W - 2; x++) {
             const int cr2 = c[x + 2], mr2 = m0[x + 2];
-            sharpen_px(x, x - 1, x + 1, cl2, cl, cc, cr, cr2, ml2, ml, mc, mr, mr2, mrow, u, d, u2, d2, mu, md, mu2, md2, o);
+            sharpen_px(x, x - 1, x + 1, cl2, cl, cc, cr, cr2, ml2, ml, mc, mr, mr2, mrow, u, d, u2, d2, mu, md, mu2, md2, g, o);
             cl2 = cl; cl = cc; cc = cr; cr = cr2;
             ml2 = ml; ml = mc; mc = mr; mr = mr2;
         }
@@ -332,12 +371,12 @@ typedef struct {
     uint8_t ref[REC_OUT_WIDTH / 2 * 3];
 } simd_ctx_t;
 static simd_ctx_t s_sctx[2] __attribute__((aligned(16)));
-static const int16_t s_k[10][8] __attribute__((aligned(16))) = {
+static const int16_t s_k[11][8] __attribute__((aligned(16))) = {
 #define KV(n) {n, n, n, n, n, n, n, n}
-    KV(0), KV(4), KV(5), KV(6), KV(8), KV(12), KV(52), KV(57), KV(90), KV(255)
+    KV(0), KV(4), KV(5), KV(6), KV(8), KV(12), KV(52), KV(57), KV(90), KV(255), KV(REC_MOT_CORE)
 #undef KV
 };
-enum { K0, K4, K5, K6, K8, K12, K52, K57, K90, K255 };
+enum { K0, K4, K5, K6, K8, K12, K52, K57, K90, K255, KMOT };
 
 /* The PIE load/store address must be in x8-x15 (a0-a5, s0, s1); a5 is used as the address register of all of them. */
 #define PIE_ADDR(insn, p) asm volatile("mv a5, %0\n\t" insn :: "r"(p) : "a5", "memory")
@@ -350,10 +389,10 @@ enum { K0, K4, K5, K6, K8, K12, K52, K57, K90, K255 };
 
 static inline __attribute__((always_inline)) void pie_half(const int hi, const bool mrow,
         const uint8_t *pu, const uint8_t *pd, const uint8_t *pu2, const uint8_t *pd2, const uint8_t *pc,
-        const simd_ctx_t *cx, int x, int16_t *sp_nmin, int16_t *sp_nmax)
+        const uint8_t *pg, const simd_ctx_t *cx, int x, int16_t *sp_nmin, int16_t *sp_nmax)
 {
     const uint8_t *pcm1 = cx->cm1 + x, *pcp1 = cx->cp1 + x, *pcm2 = cx->cm2 + x, *pcp2 = cx->cp2 + x;
-    pu += x; pd += x; pu2 += x; pd2 += x; pc += x;
+    pu += x; pd += x; pu2 += x; pd2 += x; pc += x; pg += x;
     LDX(hi, q0, q7, pu); LDX(hi, q1, q7, pd);
     VOP(vmin.s16, q2, q0, q1); VOP(vmax.s16, q3, q0, q1); VOP(vadd.s16, q6, q0, q1);
     LDX(hi, q4, q7, pcm1); LDX(hi, q5, q7, pcp1);
@@ -375,7 +414,7 @@ static inline __attribute__((always_inline)) void pie_half(const int hi, const b
         LDK(q2, K8); VOP(vadd.s16, q5, q5, q2);
         LDK(q2, K4); VOP(vmul.s16, q5, q5, q2);                            /* (x*4)>>6 = x>>4 */
         VOP(andq, q5, q5, q4); asm volatile("esp.notq q2, q4"); VOP(andq, q0, q0, q2); VOP(orq, q0, q0, q5);
-        LDK(q2, K8); VOP(andq, q2, q2, q4); VOP(vadd.s16, q1, q1, q2);     /* core += 8 where moving */
+        LDK(q2, KMOT); VOP(andq, q2, q2, q4); VOP(vadd.s16, q1, q1, q2);   /* core += REC_MOT_CORE where moving */
     }
     VOP(vadd.s16, q4, q0, q0); VOP(vadd.s16, q4, q4, q4);                /* 4v */
     VOP(vsub.s16, q5, q4, q6);                                           /* lap */
@@ -386,22 +425,24 @@ static inline __attribute__((always_inline)) void pie_half(const int hi, const b
     VOP(vmin.s16, q2, q5, q1); VOP(vmax.s16, q2, q2, q4); VOP(vsub.s16, q5, q5, q2);   /* lap beyond +-core */
     VOP(vmin.s16, q2, q6, q1); VOP(vmax.s16, q2, q2, q4); VOP(vsub.s16, q6, q6, q2);
     LDK(q4, K90); VOP(vmul.s16, q5, q5, q4); LDK(q4, K52); VOP(vmul.s16, q6, q6, q4);
-    VOP(vadd.s16, q5, q5, q6); VOP(vadd.s16, q0, q0, q5);
+    VOP(vadd.s16, q5, q5, q6);
+    LDX(hi, q6, q4, pg); VOP(vmul.s16, q5, q5, q6);                      /* x strength map, 64 = 1.0 */
+    VOP(vadd.s16, q0, q0, q5);
     VLD(q2, sp_nmin); VLD(q3, sp_nmax);
     LDK(q4, K12); VOP(vsub.s16, q5, q2, q4); VOP(vmax.s16, q0, q0, q5); VOP(vadd.s16, q5, q3, q4); VOP(vmin.s16, q0, q0, q5);
     LDK(q4, K255); VOP(vmin.s16, q0, q0, q4); LDK(q4, K0); VOP(vmax.s16, q0, q0, q4);
 }
 
 static void pie_row(simd_ctx_t *cx, const uint8_t *u, const uint8_t *d, const uint8_t *u2, const uint8_t *d2,
-                    const uint8_t *c, bool mrow)
+                    const uint8_t *c, const uint8_t *g, bool mrow)
 {
     int16_t sp_nmin[8] __attribute__((aligned(16))), sp_nmax[8] __attribute__((aligned(16))), sp_lo[8] __attribute__((aligned(16)));
     uint8_t *po = cx->out;
     asm volatile("li a5, 6\n\tesp.movx.w.sar a5" ::: "a5");
     for (int x = 0; x < REC_OUT_WIDTH; x += 16) {
-        pie_half(0, mrow, u, d, u2, d2, c, cx, x, sp_nmin, sp_nmax);
+        pie_half(0, mrow, u, d, u2, d2, c, g, cx, x, sp_nmin, sp_nmax);
         VST(q0, sp_lo);
-        pie_half(1, mrow, u, d, u2, d2, c, cx, x, sp_nmin, sp_nmax);
+        pie_half(1, mrow, u, d, u2, d2, c, g, cx, x, sp_nmin, sp_nmax);
         VLD(q1, sp_lo);
         asm volatile("esp.vunzip.8 q1, q0");                              /* 16 x s16 (0..255) -> 16 x u8 */
         VST(q1, po);
@@ -454,7 +495,7 @@ static void sharpen_rows(int r0, int r1)
                 prev = w;
             }
         }
-        pie_row(cx, u, d, u2, d2, c, mrow);
+        pie_row(cx, u, d, u2, d2, c, s_sharp_map ? s_sharp_map + r * W : s_sharp_unity, mrow);
         uint8_t *o = s_scaled + r * OROW;
         const uint32_t *lw = (const uint32_t *)cx->out;
         uint32_t *ow = (uint32_t *)o;
@@ -522,6 +563,8 @@ static esp_err_t box_scale_sharpen(const camera_frame_t *f, const camera_info_t 
     }
     esp_cache_msync((void *)f->data, cam->width * cam->height * 3 / 2, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
     s_job_frame = f;
+    s_sharp_map = isp_tune_sharp_map();     /* one map for the whole frame, both halves */
+    s_noise_map = isp_tune_noise_map();
     int64_t t0 = esp_timer_get_time();
     run_pass(1);
     stage_time(&s_stats.gather_us, &s_stats.gather_max_us, t0);
@@ -529,6 +572,37 @@ static esp_err_t box_scale_sharpen(const camera_frame_t *f, const camera_info_t 
     run_pass(2);
     stage_time(&s_stats.sharpen_us, &s_stats.sharpen_max_us, t0);
     return ESP_OK;
+}
+
+/* Firmware 0.4.0's downscale: PPA bilinear 2x, YUV420 in and out, no range change. */
+static esp_err_t ppa_scale_frame(const camera_frame_t *f, const camera_info_t *cam)
+{
+    ppa_srm_oper_config_t op = {
+        .in = {
+            .buffer = f->data,
+            .pic_w = cam->width,
+            .pic_h = cam->height,
+            .block_w = cam->width,
+            .block_h = cam->height,
+            .srm_cm = PPA_SRM_COLOR_MODE_YUV420,
+            .yuv_range = PPA_COLOR_RANGE_LIMIT,
+            .yuv_std = PPA_COLOR_CONV_STD_RGB_YUV_BT601,
+        },
+        .out = {
+            .buffer = s_scaled,
+            .buffer_size = s_scaled_size,
+            .pic_w = REC_OUT_WIDTH,
+            .pic_h = REC_OUT_HEIGHT,
+            .srm_cm = PPA_SRM_COLOR_MODE_YUV420,
+            .yuv_range = PPA_COLOR_RANGE_LIMIT,
+            .yuv_std = PPA_COLOR_CONV_STD_RGB_YUV_BT601,
+        },
+        .rotation_angle = PPA_SRM_ROTATION_ANGLE_0,
+        .scale_x = (float)REC_OUT_WIDTH / cam->width,
+        .scale_y = (float)REC_OUT_HEIGHT / cam->height,
+        .mode = PPA_TRANS_MODE_BLOCKING,
+    };
+    return ppa_do_scale_rotate_mirror(s_ppa, &op);
 }
 
 /* Grayscale: sets every chroma byte of the scaled frame to 128, as the Pi's recorder does. The ISP's
@@ -599,7 +673,7 @@ static void publish_stream_frame(void)
 {
     uint32_t len = 0;
     esp_err_t err = yuv_to_jpeg(s_scaled, REC_OUT_WIDTH, REC_OUT_HEIGHT, PPA_COLOR_RANGE_LIMIT,
-                                REC_STREAM_QUALITY, s_stream_out, s_stream_out_size, &len);
+                                s_stream_q, s_stream_out, s_stream_out_size, &len);
     if (err != ESP_OK || len == 0 || len > REC_STREAM_JPEG_CAP) {
         ESP_LOGW(TAG, "stream frame dropped: %s, %" PRIu32 " bytes", esp_err_to_name(err), len);
         return;
@@ -956,7 +1030,10 @@ static void recorder_task(void *arg)
         bool stream = __atomic_load_n(&s_stream_clients, __ATOMIC_RELAXED) > 0;
         bool need_scaled = s_enabled || s_was_enabled || (snap && !snap_full) || stream;
         int64_t t_scale = esp_timer_get_time();
-        esp_err_t scaled = need_scaled ? box_scale_sharpen(&f, &cam) : ESP_FAIL;
+        esp_err_t scaled = ESP_FAIL;
+        if (need_scaled) {
+            scaled = REC_PIPELINE_040 ? ppa_scale_frame(&f, &cam) : box_scale_sharpen(&f, &cam);
+        }
         camera_put_frame(&f);   /* hand the buffer back before encoding */
 
         if (need_scaled && scaled != ESP_OK) {
@@ -964,7 +1041,9 @@ static void recorder_task(void *arg)
             continue;
         }
         if (need_scaled) {
-            neutralise_chroma();
+            if (!REC_PIPELINE_040) {
+                neutralise_chroma();
+            }
             stage_time(&s_stats.scale_us, &s_stats.scale_max_us, t_scale);
         }
         if (snap && !snap_full) {
@@ -1137,4 +1216,20 @@ size_t recorder_stream_next(uint8_t *buf, size_t cap, uint32_t *seq, uint32_t ti
         vTaskDelay(pdMS_TO_TICKS(10));
     } while (esp_timer_get_time() < deadline);
     return 0;
+}
+
+void recorder_set_tune(int tf_share, int tf_thresh, int tf_pix, int stream_q)
+{
+    s_tf_share = tf_share;
+    s_tf_pix = tf_pix;
+    s_tf_thresh = tf_thresh;
+    s_stream_q = stream_q;
+}
+
+void recorder_get_tune(int *tf_share, int *tf_thresh, int *tf_pix, int *stream_q)
+{
+    *tf_share = s_tf_share;
+    *tf_pix = s_tf_pix;
+    *tf_thresh = s_tf_thresh;
+    *stream_q = s_stream_q;
 }

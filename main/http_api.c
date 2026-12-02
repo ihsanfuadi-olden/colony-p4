@@ -816,7 +816,7 @@ static int reg16(uint16_t hi_reg, uint8_t hi_mask)
 
 /* A number in ?key=: true if present and valid; sets *bad if present but not a number, or too long. */
 /* GET /api/isp[?denoise=&sharpen=&sharpen_floor=&demosaic=&color_matrix=&gamma=&contrast=&brightness=
- * &white_point=][&defaults=1]: image tuning, applied live and stored (see isp_tune.h for the
+ * &white_point=&lsc=&lsc_tl=&lsc_tr=&lsc_bl=&lsc_br=&edge_sharpen=][&defaults=1]: image tuning, applied live and stored (see isp_tune.h for the
  * ranges). defaults=1 starts from the defaults; the defaults themselves are not stored, so the
  * dome follows them in later firmware. */
 static esp_err_t isp_handler(httpd_req_t *req)
@@ -848,9 +848,27 @@ static esp_err_t isp_handler(httpd_req_t *req)
     if (query_int(req, "white_point", 0, 255, &n, &bad)) {
         t.white_point = (uint8_t)n;
     }
+    if (query_int(req, "lsc", 0, 255, &n, &bad)) {
+        t.lsc = (uint8_t)n;
+    }
+    if (query_int(req, "lsc_tl", 0, 255, &n, &bad)) {
+        t.lsc_tl = (uint8_t)n;
+    }
+    if (query_int(req, "lsc_tr", 0, 255, &n, &bad)) {
+        t.lsc_tr = (uint8_t)n;
+    }
+    if (query_int(req, "lsc_bl", 0, 255, &n, &bad)) {
+        t.lsc_bl = (uint8_t)n;
+    }
+    if (query_int(req, "lsc_br", 0, 255, &n, &bad)) {
+        t.lsc_br = (uint8_t)n;
+    }
+    if (query_int(req, "edge_sharpen", 0, 255, &n, &bad)) {
+        t.edge_sharpen = (uint8_t)n;
+    }
     if (bad) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "values must be numbers in range (whole numbers "
-                                   "for denoise, sharpen_floor, contrast, brightness, white_point)");
+                                   "for denoise, sharpen_floor, contrast, brightness, white_point, lsc)");
     }
     isp_tune_t cur;
     isp_tune_get(&cur);
@@ -886,10 +904,51 @@ static esp_err_t isp_handler(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "contrast", t.contrast);
     cJSON_AddNumberToObject(root, "brightness", t.brightness);
     cJSON_AddNumberToObject(root, "white_point", t.white_point);
+    cJSON_AddNumberToObject(root, "lsc", t.lsc);
+    cJSON_AddNumberToObject(root, "lsc_tl", t.lsc_tl);
+    cJSON_AddNumberToObject(root, "lsc_tr", t.lsc_tr);
+    cJSON_AddNumberToObject(root, "lsc_bl", t.lsc_bl);
+    cJSON_AddNumberToObject(root, "lsc_br", t.lsc_br);
+    cJSON_AddNumberToObject(root, "edge_sharpen", t.edge_sharpen);
     isp_tune_state(&applied, &custom, &stored);
     cJSON_AddBoolToObject(root, "applied", applied);
     cJSON_AddBoolToObject(root, "custom", custom);
     cJSON_AddBoolToObject(root, "stored", stored);
+    return send_json(req, root);
+}
+
+/* GET /api/rec_tune[?sharp=&tf_share=&tf_thresh=&tf_pix=&stream_q=]: recorder tuning for trials, applied live and NOT stored (a
+ * restart returns to the built-in values). sharp: sharpening in percent 0..300 (built-in 150); see recorder.h for the rest. */
+static esp_err_t rec_tune_handler(httpd_req_t *req)
+{
+    int share, thresh, pix, q, n;
+    bool bad = false;
+    recorder_get_tune(&share, &thresh, &pix, &q);
+    if (query_int(req, "sharp", 0, 300, &n, &bad)) {
+        isp_tune_set_rec_sharp(n);
+    }
+    if (query_int(req, "tf_share", 4, 64, &n, &bad)) {
+        share = n;
+    }
+    if (query_int(req, "tf_thresh", 2, 30, &n, &bad)) {
+        thresh = n;
+    }
+    if (query_int(req, "tf_pix", 8, 64, &n, &bad)) {
+        pix = n;
+    }
+    if (query_int(req, "stream_q", 30, 95, &n, &bad)) {
+        q = n;
+    }
+    if (bad) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "values must be whole numbers in range");
+    }
+    recorder_set_tune(share, thresh, pix, q);
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddNumberToObject(root, "sharp", isp_tune_rec_sharp());
+    cJSON_AddNumberToObject(root, "tf_share", share);
+    cJSON_AddNumberToObject(root, "tf_thresh", thresh);
+    cJSON_AddNumberToObject(root, "tf_pix", pix);
+    cJSON_AddNumberToObject(root, "stream_q", q);
     return send_json(req, root);
 }
 
@@ -1172,6 +1231,7 @@ esp_err_t http_api_start(void)
         {"/api/loglevel", HTTP_GET, loglevel_handler, false},
         {"/api/sensor", HTTP_GET, sensor_handler, false},
         {"/api/isp", HTTP_GET, isp_handler, false},
+        {"/api/rec_tune", HTTP_GET, rec_tune_handler, false},
         {"/api/reg", HTTP_GET, reg_handler, false},
         {"/api/reboot", HTTP_GET, reboot_handler, false},
         {"/api/setup", HTTP_POST, setup_handler, false},

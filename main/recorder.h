@@ -15,10 +15,20 @@
 #define REC_OUT_WIDTH   640
 #define REC_OUT_HEIGHT  480
 #define REC_SEGMENT_US  10000000
+/* 1: firmware 0.4.0's image path: PPA bilinear downscale, no sharpen, despike or temporal average, chroma as the
+ * ISP leaves it, GOP 10, QP 25-28 (Pi recorder). 0: the 2x2 box average + SIMD sharpen path of 0.3.22. */
+#define REC_PIPELINE_040 0
+#if REC_PIPELINE_040
+#define REC_GOP         10
+#define REC_QP_MIN      25      /* Pi recorder: h264_minimum_qp_value=25 */
+#define REC_QP_MAX      28      /* Pi recorder: h264_maximum_qp_value=28 */
+#else
 #define REC_GOP         100     /* one IDR per 10 s segment: with a static scene the 1 s keyframes were most of the bytes */
-#define REC_QP_MIN      24      /* the Pi uses 25; lower keeps moving areas from blocking, at a cost in size */
+#define REC_QP_MIN      24      /* the Pi uses 25; lower keeps moving areas from blocking, at a cost in size. 20 kept more
+                                 * corner detail but coded the remaining grain into every P-frame (~400 KB per file) */
 #define REC_QP_MAX      30
-#define REC_STREAM_QUALITY   70         /* JPEG quality of the MJPEG stream */
+#endif
+#define REC_STREAM_QUALITY   90         /* JPEG quality of the MJPEG stream: at 70 its 8x8 blocks showed as grain in dark areas */
 #define REC_STREAM_EVERY     2          /* a JPEG every Nth frame: at 10 fps the stream's PPA + JPEG (15 ms) pushed the loop past 100 ms */
 #define REC_STREAM_JPEG_CAP  (128 * 1024)   /* largest stream frame; bigger ones are dropped */
 
@@ -55,6 +65,13 @@ typedef struct {
 } recorder_stats_t;
 
 typedef esp_err_t (*recorder_jpeg_cb_t)(const uint8_t *jpg, size_t len, void *ctx);
+
+/* Live recorder tuning, not stored (a restart returns to the built-in values): tf_share = share of a change the temporal
+ * average takes per frame on a still pixel, x64 (4..64, built-in REC_TF_SHARE); tf_thresh = luma change treated as noise (2..30, built-in REC_TF_THRESH); tf_pix = weight x64 of a pixel's own change against
+ * that threshold, the rest coming from its 5-pixel neighbourhood (8..64, built-in REC_TF_PIX);
+ * stream_q = JPEG quality of the stream (30..95). */
+void recorder_set_tune(int tf_share, int tf_thresh, int tf_pix, int stream_q);
+void recorder_get_tune(int *tf_share, int *tf_thresh, int *tf_pix, int *stream_q);
 
 esp_err_t recorder_start(void);
 /* The camera or recorder did not start at boot: recording has stopped, so reboot to retry, counted
