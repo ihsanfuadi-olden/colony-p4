@@ -82,8 +82,7 @@ typedef struct {
 } rec_map_t;
 static rec_map_t s_sharp;       /* sharpening strength (edge_sharpen) */
 static rec_map_t s_noise;       /* noise level relative to an uncorrected pixel: the LSC gain */
-#define REC_SHARP_PCT 150    /* recorder sharpening everywhere, percent of recorder.c's REC_SHARP_A/A2: the stronger temporal
-                              * average leaves less grain to sharpen */
+#define REC_SHARP_PCT 100    /* recorder sharpening everywhere, percent of recorder.c's REC_SHARP_A */
 static int s_rec_sharp = REC_SHARP_PCT;   /* isp_tune_set_rec_sharp, not stored */
 
 static int s_fd = -1;

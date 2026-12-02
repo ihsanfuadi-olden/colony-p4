@@ -27,20 +27,23 @@
 #include "timekeep.h"
 
 #define REC_FPS             10
-#define REC_SHARP_A         90          /* sharpen gain x64 on the distance-1 Laplacian (64 = 1.0) */
-#define REC_SHARP_A2        52          /* gain x64 on the distance-2 Laplacian (mid band) */
-#define REC_SHARP_CORE      5           /* Laplacian below core is noise and is left alone; core grows with luma: */
-#define REC_SHARP_CORE_DIV  9           /*   core = REC_SHARP_CORE + luma / REC_SHARP_CORE_DIV (bright areas are noisier) */
-#define REC_SHARP_LIMIT     12          /* sharpening may overshoot the 4-neighbour range by at most this (no halos) */
+/* Unsharp mask: detail = pixel - its 3x3 Gaussian blur (1-2-1 both ways, so every direction is treated alike and a
+ * slanted line is not sharpened into steps), detail below a noise floor left alone (soft: the floor is subtracted, so
+ * there is no step), the rest added back x REC_SHARP_A. Up to 0.3.36 this was a plus-shaped Laplacian plus a sparse
+ * distance-2 one at about 6x and 3x the pixel's difference from its neighbours: nearly every edge ran into the
+ * overshoot limit, which gave the bedding a cut-out look and slanted lines steps. */
+#define REC_SHARP_A         128         /* amount x64 (128 = the detail added back twice); isp_tune scales it per pixel */
+#define REC_SHARP_CORE16    16          /* noise floor of the detail, x16: core16 = REC_SHARP_CORE16 + luma * 21/64 */
+#define REC_SHARP_CORE_K    21          /*   (about 1 + luma/48 levels: bright areas are noisier) */
+#define REC_SHARP_LIMIT     16          /* overshoot of the 4-neighbour range at most this (no halos) */
 #define REC_TF_SHARE        16          /* temporal filter: share of a change taken per frame on a still pixel, x64 (16 = 1/4).
                                          * 6 with a threshold of 10 removed the bedding grain but left trails behind moving mice */
 #define REC_TF_PIX          32          /* weight x64 of a pixel's own change against the threshold (32: grain up to 2x the
                                          * threshold is averaged unless its neighbours changed too) */
 #define REC_TF_THRESH       7           /* temporal filter: a luma change below this is noise and is averaged */
 #define REC_MOT_FRAMES      4           /* a pixel that moved is treated as un-denoised for this many frames */
-#define REC_MOT_CORE        40          /* extra sharpen noise floor on those pixels: their grain is not averaged yet and the
-                                         * 70 ms exposure blurs them anyway, so only their outline is sharpened (8 left the fur
-                                         * of moving mice grainy) */
+#define REC_MOT_CORE        24          /* extra sharpen noise floor (x16) near those pixels: their grain is not averaged yet.
+                                         * 0.3.35 also blurred them and raised the floor by 40 levels: a soft halo round mice */
 #define REC_DESPIKE_T       6           /* an isolated pixel may differ from its 4 neighbours by at most this */
 #define REC_BITRATE         4000000     /* high enough that the QP bounds, not the bitrate, decide quality */
 /* segq's MIN_FREE_PSRAM_BLOCK is sized for two of these. Above about 2.4 Mbps a segment closes early
@@ -205,7 +208,7 @@ static esp_err_t init_encoder(void)
     return mp4_seg_init(&s_seg, SEG_DATA_CAP, SEG_MAX_SAMPLES, REC_OUT_WIDTH, REC_OUT_HEIGHT, REC_FPS);
 }
 
-/* Light sharpen of the scaled luma, brightness-aware. The ISP's own sharpener cannot do this: it has one
+/* Sharpen of the scaled luma, brightness-aware (see REC_SHARP_A). The ISP's own sharpener cannot do this: it has one
  * noise floor for the whole frame, so any gain that restores detail also puts white noise in bright areas and
  * black dots in clipped white. Here the noise floor rises with luma, and a pixel that differs from all four
  * neighbours by more than REC_DESPIKE_T is pulled back first, so dots are not sharpened.
@@ -270,16 +273,12 @@ static void gather_rows(int r0, int r1)
     }
 }
 
-/* One output pixel. The row's horizontal taps (c: x-2..x+2, m: motion flags x-2..x+2) come in as values so the
- * interior loop carries them in registers (one new load each per pixel instead of five). Inlined into three
- * loops (left edge, interior, right edge). mrow: some row within 2 has a motion flag. */
-static inline __attribute__((always_inline)) void sharpen_px(int x, int xl, int xr,
-        int cl2, int cl, int cc, int cr, int cr2, int ml2, int ml, int mc, int mr, int mr2, bool mrow,
-        const uint8_t *u, const uint8_t *d, const uint8_t *u2, const uint8_t *d2,
-        const uint8_t *mu, const uint8_t *md, const uint8_t *mu2, const uint8_t *md2, const uint8_t *g, uint8_t *o)
+/* One output pixel (the reference for the SIMD code, REC_SIMD_VERIFY). mot: a motion flag within 2 pixels. */
+static inline __attribute__((always_inline)) void sharpen_px(int x, int xl, int xr, bool mot,
+        const uint8_t *u, const uint8_t *c, const uint8_t *d, const uint8_t *g, uint8_t *o)
 {
-    int v = cc;
-    const int n0 = u[x], n1 = d[x], n2 = cl, n3 = cr;
+    int v = c[x];
+    const int n0 = u[x], n1 = d[x], n2 = c[xl], n3 = c[xr];
     int nmin = n0 < n1 ? n0 : n1, nmax = n0 < n1 ? n1 : n0;
     if (n2 < nmin) nmin = n2;
     if (n2 > nmax) nmax = n2;
@@ -290,34 +289,15 @@ static inline __attribute__((always_inline)) void sharpen_px(int x, int xl, int 
     } else if (v < nmin - REC_DESPIKE_T) {
         v = nmin - REC_DESPIKE_T;
     }
-    int core = REC_SHARP_CORE + v / REC_SHARP_CORE_DIV;
-    /* Moving: the grain here is not averaged yet, so smooth it and sharpen less. The flag is the
-     * largest within 2 pixels (not per pixel), so the treatment covers a whole patch and does not
-     * speckle. */
-    if (mrow) {
-        int m = mc;
-        if (ml > m) m = ml;
-        if (mr > m) m = mr;
-        if (ml2 > m) m = ml2;
-        if (mr2 > m) m = mr2;
-        if (mu[x] > m) m = mu[x];
-        if (md[x] > m) m = md[x];
-        if (mu2[x] > m) m = mu2[x];
-        if (md2[x] > m) m = md2[x];
-        if (m) {
-            /* 1-2-1 kernel over the 3x3 block */
-            const int dg = u[xl] + u[xr] + d[xl] + d[xr];
-            v = (4 * v + 2 * (n0 + n1 + n2 + n3) + dg + 8) >> 4;
-            core += REC_MOT_CORE;
-        }
+    const int diag = u[xl] + u[xr] + d[xl] + d[xr];
+    const int det = 12 * v - 2 * (n0 + n1 + n2 + n3) - diag;          /* 16 x (v - 3x3 Gaussian) */
+    int core = REC_SHARP_CORE16 + (((v > 0 ? v : 0) * REC_SHARP_CORE_K) >> 6);
+    if (mot) {
+        core += REC_MOT_CORE;
     }
-    const int lap = 4 * v - n0 - n1 - n2 - n3;
-    const int lap2 = 4 * v - u2[x] - d2[x] - cl2 - cr2;
-    int add = 0;
-    if (lap > core) add += ((lap - core) * REC_SHARP_A) >> 6;
-    else if (lap < -core) add += ((lap + core) * REC_SHARP_A) >> 6;
-    if (lap2 > core) add += ((lap2 - core) * REC_SHARP_A2) >> 6;
-    else if (lap2 < -core) add += ((lap2 + core) * REC_SHARP_A2) >> 6;
+    const int dc = det > core ? det - core : (det < -core ? det + core : 0);
+    int add = (dc * REC_SHARP_A) >> 6;
+    add = (add * 4) >> 6;               /* / 16 */
     add = (add * g[x]) >> 6;            /* strength map (isp_tune_sharp_map), 64 = 1.0 */
     v += add;
     if (v < nmin - REC_SHARP_LIMIT) v = nmin - REC_SHARP_LIMIT;
@@ -331,31 +311,24 @@ static void __attribute__((unused)) sharpen_rows_scalar(int r0, int r1, uint8_t 
     for (int r = r0; r < r1; r++) {
         const int ru = r > 0 ? r - 1 : 0, rd = r < H - 1 ? r + 1 : H - 1;
         const int ru2 = r > 1 ? r - 2 : 0, rd2 = r < H - 2 ? r + 2 : H - 1;
-        const uint8_t *c = s_luma + r * W;
-        const uint8_t *u = s_luma + ru * W, *d = s_luma + rd * W;
-        const uint8_t *u2 = s_luma + ru2 * W, *d2 = s_luma + rd2 * W;
-        const uint8_t *m0 = s_mot + r * W;
-        const uint8_t *mu = s_mot + ru * W, *md = s_mot + rd * W;
+        const uint8_t *c = s_luma + r * W, *u = s_luma + ru * W, *d = s_luma + rd * W;
+        const uint8_t *m0 = s_mot + r * W, *mu = s_mot + ru * W, *md = s_mot + rd * W;
         const uint8_t *mu2 = s_mot + ru2 * W, *md2 = s_mot + rd2 * W;
         uint8_t *o = (dst0 ? dst0 : s_scaled + r * OROW);
         const uint8_t *g = s_sharp_map ? s_sharp_map + r * W : s_sharp_unity;
         const bool mrow = s_rowmot[r] | s_rowmot[ru] | s_rowmot[rd] | s_rowmot[ru2] | s_rowmot[rd2];
-#define EDGE(X, XL, XR, XL2, XR2) \
-        sharpen_px(X, XL, XR, c[XL2], c[XL], c[X], c[XR], c[XR2], m0[XL2], m0[XL], m0[X], m0[XR], m0[XR2], \
-                   mrow, u, d, u2, d2, mu, md, mu2, md2, g, o)
-        EDGE(0, 0, 1, 0, 2);
-        EDGE(1, 0, 2, 0, 3);
-        int cl2 = c[0], cl = c[1], cc = c[2], cr = c[3];
-        int ml2 = m0[0], ml = m0[1], mc = m0[2], mr = m0[3];
-        for (int x = 2; x < W - 2; x++) {
-            const int cr2 = c[x + 2], mr2 = m0[x + 2];
-            sharpen_px(x, x - 1, x + 1, cl2, cl, cc, cr, cr2, ml2, ml, mc, mr, mr2, mrow, u, d, u2, d2, mu, md, mu2, md2, g, o);
-            cl2 = cl; cl = cc; cc = cr; cr = cr2;
-            ml2 = ml; ml = mc; mc = mr; mr = mr2;
+        for (int x = 0; x < W; x++) {
+            const int xl = x > 0 ? x - 1 : 0, xr = x < W - 1 ? x + 1 : W - 1;
+            bool mot = false;
+            if (mrow) {
+                for (int k = -2; k <= 2; k++) {
+                    const int xk = x + k < 0 ? 0 : (x + k > W - 1 ? W - 1 : x + k);
+                    mot |= m0[xk] != 0;
+                }
+                mot |= mu[x] || md[x] || mu2[x] || md2[x];
+            }
+            sharpen_px(x, xl, xr, mot, u, c, d, g, o);
         }
-        EDGE(W - 2, W - 3, W - 1, W - 4, W - 1);
-        EDGE(W - 1, W - 2, W - 1, W - 3, W - 1);
-#undef EDGE
     }
 }
 
@@ -364,19 +337,20 @@ static void __attribute__((unused)) sharpen_rows_scalar(int r0, int r1, uint8_t 
  * Horizontal neighbours cannot be loaded unaligned, so each row gets shifted copies in internal RAM first. ---- */
 #define REC_SIMD_VERIFY 0
 typedef struct {
-    uint8_t cm2[REC_OUT_WIDTH], cm1[REC_OUT_WIDTH], cp1[REC_OUT_WIDTH], cp2[REC_OUT_WIDTH];
+    uint8_t cm1[REC_OUT_WIDTH], cp1[REC_OUT_WIDTH];
     uint8_t um1[REC_OUT_WIDTH], up1[REC_OUT_WIDTH], dm1[REC_OUT_WIDTH], dp1[REC_OUT_WIDTH];
     uint8_t mot[REC_OUT_WIDTH];     /* non-zero: a motion flag within 2 pixels (plus shape) */
     uint8_t out[REC_OUT_WIDTH];     /* sharpened luma of the row */
     uint8_t ref[REC_OUT_WIDTH / 2 * 3];
 } simd_ctx_t;
 static simd_ctx_t s_sctx[2] __attribute__((aligned(16)));
-static const int16_t s_k[11][8] __attribute__((aligned(16))) = {
+static const int16_t s_k[9][8] __attribute__((aligned(16))) = {
 #define KV(n) {n, n, n, n, n, n, n, n}
-    KV(0), KV(4), KV(5), KV(6), KV(8), KV(12), KV(52), KV(57), KV(90), KV(255), KV(REC_MOT_CORE)
+    KV(0), KV(4), KV(REC_DESPIKE_T), KV(REC_SHARP_CORE16), KV(REC_SHARP_CORE_K), KV(255), KV(REC_MOT_CORE),
+    KV(REC_SHARP_A), KV(REC_SHARP_LIMIT)
 #undef KV
 };
-enum { K0, K4, K5, K6, K8, K12, K52, K57, K90, K255, KMOT };
+enum { K0, K4, KDESPIKE, KCORE, KCOREK, K255, KMOT, KAMT, KLIM };
 
 /* The PIE load/store address must be in x8-x15 (a0-a5, s0, s1); a5 is used as the address register of all of them. */
 #define PIE_ADDR(insn, p) asm volatile("mv a5, %0\n\t" insn :: "r"(p) : "a5", "memory")
@@ -387,62 +361,53 @@ enum { K0, K4, K5, K6, K8, K12, K52, K57, K90, K255, KMOT };
 #define VLD(q, p) PIE_ADDR("esp.vld.128.ip " #q ", a5, 0", p)
 #define VST(q, p) PIE_ADDR("esp.vst.128.ip " #q ", a5, 0", p)
 
+/* q7 is only ever the scratch half of a widening load. */
 static inline __attribute__((always_inline)) void pie_half(const int hi, const bool mrow,
-        const uint8_t *pu, const uint8_t *pd, const uint8_t *pu2, const uint8_t *pd2, const uint8_t *pc,
-        const uint8_t *pg, const simd_ctx_t *cx, int x, int16_t *sp_nmin, int16_t *sp_nmax)
+        const uint8_t *pu, const uint8_t *pd, const uint8_t *pc, const uint8_t *pg, const simd_ctx_t *cx, int x,
+        int16_t *sp_nmin, int16_t *sp_nmax)
 {
-    const uint8_t *pcm1 = cx->cm1 + x, *pcp1 = cx->cp1 + x, *pcm2 = cx->cm2 + x, *pcp2 = cx->cp2 + x;
-    pu += x; pd += x; pu2 += x; pd2 += x; pc += x; pg += x;
+    const uint8_t *pcm1 = cx->cm1 + x, *pcp1 = cx->cp1 + x;
+    const uint8_t *pum1 = cx->um1 + x, *pup1 = cx->up1 + x, *pdm1 = cx->dm1 + x, *pdp1 = cx->dp1 + x;
+    pu += x; pd += x; pc += x; pg += x;
     LDX(hi, q0, q7, pu); LDX(hi, q1, q7, pd);
     VOP(vmin.s16, q2, q0, q1); VOP(vmax.s16, q3, q0, q1); VOP(vadd.s16, q6, q0, q1);
     LDX(hi, q4, q7, pcm1); LDX(hi, q5, q7, pcp1);
     VOP(vmin.s16, q2, q2, q4); VOP(vmin.s16, q2, q2, q5); VOP(vmax.s16, q3, q3, q4); VOP(vmax.s16, q3, q3, q5);
     VOP(vadd.s16, q6, q6, q4); VOP(vadd.s16, q6, q6, q5);                 /* q6 = n0+n1+n2+n3 */
-    LDX(hi, q0, q7, pc); LDK(q1, K6);                                    /* despike: clamp to [nmin-6, nmax+6] */
+    LDX(hi, q0, q7, pc); LDK(q1, KDESPIKE);                              /* despike: clamp to [nmin-6, nmax+6] */
     VOP(vsub.s16, q4, q2, q1); VOP(vmax.s16, q0, q0, q4); VOP(vadd.s16, q4, q3, q1); VOP(vmin.s16, q0, q0, q4);
     VST(q2, sp_nmin); VST(q3, sp_nmax);
-    LDK(q4, K0); VOP(vmax.s16, q1, q0, q4);                              /* core = 5 + v/9 = 5 + (((v*57)>>6)*8)>>6 */
-    LDK(q4, K57); VOP(vmul.s16, q1, q1, q4); LDK(q4, K8); VOP(vmul.s16, q1, q1, q4);
-    LDK(q4, K5); VOP(vadd.s16, q1, q1, q4);
+    LDX(hi, q4, q7, pum1); LDX(hi, q5, q7, pup1); VOP(vadd.s16, q4, q4, q5);
+    LDX(hi, q5, q7, pdm1); VOP(vadd.s16, q4, q4, q5); LDX(hi, q5, q7, pdp1); VOP(vadd.s16, q4, q4, q5);   /* q4 = diag */
+    VOP(vadd.s16, q5, q6, q6); VOP(vadd.s16, q4, q4, q5);                /* q4 = 2*(n0+..+n3) + diag */
+    VOP(vadd.s16, q5, q0, q0); VOP(vadd.s16, q5, q5, q5); VOP(vadd.s16, q6, q5, q5); VOP(vadd.s16, q5, q5, q6);   /* 12v */
+    VOP(vsub.s16, q5, q5, q4);                                           /* q5 = det = 16 x (v - blur) */
+    LDK(q4, K0); VOP(vmax.s16, q1, q0, q4);                              /* core = CORE16 + (max(v,0)*K)>>6 */
+    LDK(q4, KCOREK); VOP(vmul.s16, q1, q1, q4); LDK(q4, KCORE); VOP(vadd.s16, q1, q1, q4);
     if (mrow) {
-        const uint8_t *pm = cx->mot + x, *pum1 = cx->um1 + x, *pup1 = cx->up1 + x, *pdm1 = cx->dm1 + x, *pdp1 = cx->dp1 + x;
-        LDX(hi, q4, q3, pm); LDK(q5, K0); VOP(vcmp.gt.s16, q4, q4, q5);    /* q4 = motion mask */
-        LDX(hi, q5, q3, pum1); LDX(hi, q2, q3, pup1); VOP(vadd.s16, q5, q5, q2);
-        LDX(hi, q2, q3, pdm1); VOP(vadd.s16, q5, q5, q2); LDX(hi, q2, q3, pdp1); VOP(vadd.s16, q5, q5, q2);
-        VOP(vadd.s16, q2, q6, q6); VOP(vadd.s16, q5, q5, q2);              /* + 2*(n0+..+n3) */
-        VOP(vadd.s16, q2, q0, q0); VOP(vadd.s16, q2, q2, q2); VOP(vadd.s16, q5, q5, q2);   /* + 4v */
-        LDK(q2, K8); VOP(vadd.s16, q5, q5, q2);
-        LDK(q2, K4); VOP(vmul.s16, q5, q5, q2);                            /* (x*4)>>6 = x>>4 */
-        VOP(andq, q5, q5, q4); asm volatile("esp.notq q2, q4"); VOP(andq, q0, q0, q2); VOP(orq, q0, q0, q5);
-        LDK(q2, KMOT); VOP(andq, q2, q2, q4); VOP(vadd.s16, q1, q1, q2);   /* core += REC_MOT_CORE where moving */
+        const uint8_t *pm = cx->mot + x;
+        LDX(hi, q4, q7, pm); LDK(q6, K0); VOP(vcmp.gt.s16, q4, q4, q6);    /* q4 = motion mask */
+        LDK(q6, KMOT); VOP(andq, q6, q6, q4); VOP(vadd.s16, q1, q1, q6);   /* core += REC_MOT_CORE where moving */
     }
-    VOP(vadd.s16, q4, q0, q0); VOP(vadd.s16, q4, q4, q4);                /* 4v */
-    VOP(vsub.s16, q5, q4, q6);                                           /* lap */
-    LDX(hi, q6, q3, pu2); LDX(hi, q2, q3, pd2); VOP(vadd.s16, q6, q6, q2);
-    LDX(hi, q2, q3, pcm2); VOP(vadd.s16, q6, q6, q2); LDX(hi, q2, q3, pcp2); VOP(vadd.s16, q6, q6, q2);
-    VOP(vsub.s16, q6, q4, q6);                                           /* lap2 */
     LDK(q4, K0); VOP(vsub.s16, q4, q4, q1);                              /* -core */
-    VOP(vmin.s16, q2, q5, q1); VOP(vmax.s16, q2, q2, q4); VOP(vsub.s16, q5, q5, q2);   /* lap beyond +-core */
-    VOP(vmin.s16, q2, q6, q1); VOP(vmax.s16, q2, q2, q4); VOP(vsub.s16, q6, q6, q2);
-    LDK(q4, K90); VOP(vmul.s16, q5, q5, q4); LDK(q4, K52); VOP(vmul.s16, q6, q6, q4);
-    VOP(vadd.s16, q5, q5, q6);
-    LDX(hi, q6, q4, pg); VOP(vmul.s16, q5, q5, q6);                      /* x strength map, 64 = 1.0 */
+    VOP(vmin.s16, q2, q5, q1); VOP(vmax.s16, q2, q2, q4); VOP(vsub.s16, q5, q5, q2);   /* det beyond +-core */
+    LDK(q4, KAMT); VOP(vmul.s16, q5, q5, q4); LDK(q4, K4); VOP(vmul.s16, q5, q5, q4);
+    LDX(hi, q6, q7, pg); VOP(vmul.s16, q5, q5, q6);                      /* x strength map, 64 = 1.0 */
     VOP(vadd.s16, q0, q0, q5);
     VLD(q2, sp_nmin); VLD(q3, sp_nmax);
-    LDK(q4, K12); VOP(vsub.s16, q5, q2, q4); VOP(vmax.s16, q0, q0, q5); VOP(vadd.s16, q5, q3, q4); VOP(vmin.s16, q0, q0, q5);
+    LDK(q4, KLIM); VOP(vsub.s16, q5, q2, q4); VOP(vmax.s16, q0, q0, q5); VOP(vadd.s16, q5, q3, q4); VOP(vmin.s16, q0, q0, q5);
     LDK(q4, K255); VOP(vmin.s16, q0, q0, q4); LDK(q4, K0); VOP(vmax.s16, q0, q0, q4);
 }
 
-static void pie_row(simd_ctx_t *cx, const uint8_t *u, const uint8_t *d, const uint8_t *u2, const uint8_t *d2,
-                    const uint8_t *c, const uint8_t *g, bool mrow)
+static void pie_row(simd_ctx_t *cx, const uint8_t *u, const uint8_t *d, const uint8_t *c, const uint8_t *g, bool mrow)
 {
     int16_t sp_nmin[8] __attribute__((aligned(16))), sp_nmax[8] __attribute__((aligned(16))), sp_lo[8] __attribute__((aligned(16)));
     uint8_t *po = cx->out;
     asm volatile("li a5, 6\n\tesp.movx.w.sar a5" ::: "a5");
     for (int x = 0; x < REC_OUT_WIDTH; x += 16) {
-        pie_half(0, mrow, u, d, u2, d2, c, g, cx, x, sp_nmin, sp_nmax);
+        pie_half(0, mrow, u, d, c, g, cx, x, sp_nmin, sp_nmax);
         VST(q0, sp_lo);
-        pie_half(1, mrow, u, d, u2, d2, c, g, cx, x, sp_nmin, sp_nmax);
+        pie_half(1, mrow, u, d, c, g, cx, x, sp_nmin, sp_nmax);
         VLD(q1, sp_lo);
         asm volatile("esp.vunzip.8 q1, q0");                              /* 16 x s16 (0..255) -> 16 x u8 */
         VST(q1, po);
@@ -479,11 +444,10 @@ static void sharpen_rows(int r0, int r1)
         const int ru = r > 0 ? r - 1 : 0, rd = r < H - 1 ? r + 1 : H - 1;
         const int ru2 = r > 1 ? r - 2 : 0, rd2 = r < H - 2 ? r + 2 : H - 1;
         const uint8_t *c = s_luma + r * W, *u = s_luma + ru * W, *d = s_luma + rd * W;
-        const uint8_t *u2 = s_luma + ru2 * W, *d2 = s_luma + rd2 * W;
         const bool mrow = s_rowmot[r] | s_rowmot[ru] | s_rowmot[rd] | s_rowmot[ru2] | s_rowmot[rd2];
-        shift_up(cx->cm1, c, 1); shift_up(cx->cm2, c, 2); shift_down(cx->cp1, c, 1); shift_down(cx->cp2, c, 2);
+        shift_up(cx->cm1, c, 1); shift_down(cx->cp1, c, 1);
+        shift_up(cx->um1, u, 1); shift_down(cx->up1, u, 1); shift_up(cx->dm1, d, 1); shift_down(cx->dp1, d, 1);
         if (mrow) {
-            shift_up(cx->um1, u, 1); shift_down(cx->up1, u, 1); shift_up(cx->dm1, d, 1); shift_down(cx->dp1, d, 1);
             const uint32_t *m0 = (const uint32_t *)(s_mot + r * W), *mu = (const uint32_t *)(s_mot + ru * W);
             const uint32_t *md = (const uint32_t *)(s_mot + rd * W), *mu2 = (const uint32_t *)(s_mot + ru2 * W);
             const uint32_t *md2 = (const uint32_t *)(s_mot + rd2 * W);
@@ -495,7 +459,7 @@ static void sharpen_rows(int r0, int r1)
                 prev = w;
             }
         }
-        pie_row(cx, u, d, u2, d2, c, s_sharp_map ? s_sharp_map + r * W : s_sharp_unity, mrow);
+        pie_row(cx, u, d, c, s_sharp_map ? s_sharp_map + r * W : s_sharp_unity, mrow);
         uint8_t *o = s_scaled + r * OROW;
         const uint32_t *lw = (const uint32_t *)cx->out;
         uint32_t *ow = (uint32_t *)o;

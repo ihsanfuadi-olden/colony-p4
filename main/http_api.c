@@ -918,7 +918,7 @@ static esp_err_t isp_handler(httpd_req_t *req)
 }
 
 /* GET /api/rec_tune[?sharp=&tf_share=&tf_thresh=&tf_pix=&stream_q=]: recorder tuning for trials, applied live and NOT stored (a
- * restart returns to the built-in values). sharp: sharpening in percent 0..300 (built-in 150); see recorder.h for the rest. */
+ * restart returns to the built-in values). sharp: sharpening in percent 0..300 (built-in 100); see recorder.h for the rest. */
 static esp_err_t rec_tune_handler(httpd_req_t *req)
 {
     int share, thresh, pix, q, n;

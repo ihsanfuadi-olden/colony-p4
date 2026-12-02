@@ -65,8 +65,8 @@ esp_err_t isp_tune_set(const isp_tune_t *t);
  * 16-byte aligned), built from lsc, edge_sharpen and isp_tune_set_rec_sharp; NULL when it is 1.0 everywhere. */
 const uint8_t *isp_tune_sharp_map(void);
 
-/* Recorder sharpening strength everywhere in percent (0..300, built-in 150), on top of edge_sharpen. Live only, not
- * stored: a restart returns to 150. */
+/* Recorder sharpening strength everywhere in percent (0..300, built-in 100), on top of edge_sharpen. Live only, not
+ * stored: a restart returns to 100. */
 void isp_tune_set_rec_sharp(int pct);
 int isp_tune_rec_sharp(void);
 
