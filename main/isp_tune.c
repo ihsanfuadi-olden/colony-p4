@@ -46,11 +46,14 @@ static const isp_tune_t DEFAULTS = {
     .sharpen_floor = 6,
     .demosaic = 0.5f,
     .color_matrix = 0.0f,   /* the image is grayscale, so the matrix only adds noise */
-    .gamma = 0.68f,
+    .gamma = 0.8f,          /* 0.68 left the shadows grey; 0.8 gives real black and clips fewer white mice */
     .contrast = 180,
     .brightness = -55,      /* deep blacks like the reference video */
-    .white_point = 160,     /* brightness of the reference at the 62 ms exposure in config.c, without sensor gain */
-    .lsc = 0,
+    .white_point = 190,     /* with the 20 ms, 3.5x exposure in config.c */
+    .lsc = 60,              /* the IR lighting and the lens leave the corners dark */
+    .lsc_tl = 200,          /* water bottle corner */
+    .lsc_br = 255,          /* food hopper corner */
+    .edge_sharpen = 50,     /* the lens resolves less toward the corners LSC lifts */
 };
 
 /* Espressif's OV5647 colour matrix (rows sum to 1, so grey stays grey, but it amplifies the

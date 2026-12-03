@@ -8,10 +8,10 @@
 
 #define NVS_NS "dome"
 
-/* 62 ms (the Pi's exposure 620) at base gain; the tone curve in isp_tune.c brings it to the reference brightness.
- * Sensor gain made the files much larger for no visible gain. Was 30 ms (0.4.0), 20 ms at 2.125x before that. */
-#define DEFAULT_EXPOSURE_US 62000
-#define DEFAULT_GAIN_X16    16
+/* 20 ms at 3.5x: 62 ms and 35 ms smeared moving mice. One 50 Hz mains cycle, so flickering lights give no banding.
+ * The recorder's temporal average takes the extra grain of the gain on still areas. Was 62 ms at 1x (0.3.23-0.3.40). */
+#define DEFAULT_EXPOSURE_US 20000
+#define DEFAULT_GAIN_X16    56
 #define DEFAULT_BAYER       ESP_CAM_SENSOR_BAYER_BGGR
 
 static const char *TAG = "config";

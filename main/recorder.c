@@ -44,6 +44,8 @@
 #define REC_MOT_FRAMES      4           /* a pixel that moved is treated as un-denoised for this many frames */
 #define REC_MOT_CORE        24          /* extra sharpen noise floor (x16) near those pixels: their grain is not averaged yet.
                                          * 0.3.35 also blurred them and raised the floor by 40 levels: a soft halo round mice */
+#define REC_MOT_SMOOTH      48          /* near those pixels the detail below the floor (their grain) is also taken out, x64
+                                         * (48 = 3/4): edges stay, so unlike the 0.3.35 blur there is no halo */
 #define REC_DESPIKE_T       6           /* an isolated pixel may differ from its 4 neighbours by at most this */
 #define REC_BITRATE         4000000     /* high enough that the QP bounds, not the bitrate, decide quality */
 /* segq's MIN_FREE_PSRAM_BLOCK is sized for two of these. Above about 2.4 Mbps a segment closes early
@@ -296,6 +298,10 @@ static inline __attribute__((always_inline)) void sharpen_px(int x, int xl, int 
         core += REC_MOT_CORE;
     }
     const int dc = det > core ? det - core : (det < -core ? det + core : 0);
+    if (mot) {
+        int sm = ((det - dc) * REC_MOT_SMOOTH) >> 6;   /* the detail within +-core */
+        v -= (sm * 4) >> 6;                             /* / 16 */
+    }
     int add = (dc * REC_SHARP_A) >> 6;
     add = (add * 4) >> 6;               /* / 16 */
     add = (add * g[x]) >> 6;            /* strength map (isp_tune_sharp_map), 64 = 1.0 */
@@ -344,13 +350,13 @@ typedef struct {
     uint8_t ref[REC_OUT_WIDTH / 2 * 3];
 } simd_ctx_t;
 static simd_ctx_t s_sctx[2] __attribute__((aligned(16)));
-static const int16_t s_k[9][8] __attribute__((aligned(16))) = {
+static const int16_t s_k[10][8] __attribute__((aligned(16))) = {
 #define KV(n) {n, n, n, n, n, n, n, n}
     KV(0), KV(4), KV(REC_DESPIKE_T), KV(REC_SHARP_CORE16), KV(REC_SHARP_CORE_K), KV(255), KV(REC_MOT_CORE),
-    KV(REC_SHARP_A), KV(REC_SHARP_LIMIT)
+    KV(REC_SHARP_A), KV(REC_SHARP_LIMIT), KV(REC_MOT_SMOOTH)
 #undef KV
 };
-enum { K0, K4, KDESPIKE, KCORE, KCOREK, K255, KMOT, KAMT, KLIM };
+enum { K0, K4, KDESPIKE, KCORE, KCOREK, K255, KMOT, KAMT, KLIM, KSMOOTH };
 
 /* The PIE load/store address must be in x8-x15 (a0-a5, s0, s1); a5 is used as the address register of all of them. */
 #define PIE_ADDR(insn, p) asm volatile("mv a5, %0\n\t" insn :: "r"(p) : "a5", "memory")
@@ -388,9 +394,13 @@ static inline __attribute__((always_inline)) void pie_half(const int hi, const b
         const uint8_t *pm = cx->mot + x;
         LDX(hi, q4, q7, pm); LDK(q6, K0); VOP(vcmp.gt.s16, q4, q4, q6);    /* q4 = motion mask */
         LDK(q6, KMOT); VOP(andq, q6, q6, q4); VOP(vadd.s16, q1, q1, q6);   /* core += REC_MOT_CORE where moving */
+        LDK(q3, KSMOOTH); VOP(andq, q3, q3, q4);                          /* q3 = REC_MOT_SMOOTH where moving (nmax is stored) */
     }
     LDK(q4, K0); VOP(vsub.s16, q4, q4, q1);                              /* -core */
     VOP(vmin.s16, q2, q5, q1); VOP(vmax.s16, q2, q2, q4); VOP(vsub.s16, q5, q5, q2);   /* det beyond +-core */
+    if (mrow) {                                                          /* v -= detail within +-core x smooth / 16 */
+        VOP(vmul.s16, q2, q2, q3); LDK(q4, K4); VOP(vmul.s16, q2, q2, q4); VOP(vsub.s16, q0, q0, q2);
+    }
     LDK(q4, KAMT); VOP(vmul.s16, q5, q5, q4); LDK(q4, K4); VOP(vmul.s16, q5, q5, q4);
     LDX(hi, q6, q7, pg); VOP(vmul.s16, q5, q5, q6);                      /* x strength map, 64 = 1.0 */
     VOP(vadd.s16, q0, q0, q5);
